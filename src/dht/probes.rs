@@ -41,12 +41,11 @@ use sp_core::{blake2_256, hexdisplay::HexDisplay};
 use sp_statement_store::{StatementEvent, Topic, TopicFilter, MAX_ANY_TOPICS};
 use std::{
 	collections::{BTreeMap, HashMap, HashSet},
-	fmt::Write as _,
 	ops::Range,
 	sync::Arc,
 	time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::Mutex;
 
 type Hash = [u8; 32];
 
@@ -118,34 +117,51 @@ struct Probe {
 	step: Option<usize>,
 	/// Replicas that stored it so far.
 	arrived: HashSet<usize>,
+	/// Seconds until the first replica stored it.
+	first: Option<f64>,
+	/// On all replicas, or past its deadline.
+	settled: bool,
 }
 
-/// Delivery of the probes written in one load step, latencies in seconds.
-#[derive(Default)]
-struct Latencies {
-	probes: u64,
-	complete: u64,
-	first: Vec<f64>,
-	all: Vec<f64>,
+/// How the delivery of a settled probe ended, latencies in seconds. A probe that missed a replica
+/// within its deadline has no `all`.
+struct Outcome {
+	step: Option<usize>,
+	first: Option<f64>,
+	all: Option<f64>,
 }
 
-impl Latencies {
-	fn line(&mut self) -> String {
-		self.first.sort_by(f64::total_cmp);
-		self.all.sort_by(f64::total_cmp);
-		format!(
-			"{} probes, {} on all replicas in time; all replicas p50 {} p90 {} p99 {} max {}; \
-			 first replica p50 {} p99 {}",
-			self.probes,
-			self.complete,
-			quantile(&self.all, 0.5),
-			quantile(&self.all, 0.9),
-			quantile(&self.all, 0.99),
-			quantile(&self.all, 1.0),
-			quantile(&self.first, 0.5),
-			quantile(&self.first, 0.99),
-		)
+/// Delivery of `outcomes`, one line per load step in run order, idle last.
+fn lines(schedule: &Schedule, outcomes: &[Outcome]) -> Vec<String> {
+	let mut steps: BTreeMap<(bool, Option<usize>), Vec<&Outcome>> = BTreeMap::new();
+	for outcome in outcomes {
+		steps.entry((outcome.step.is_none(), outcome.step)).or_default().push(outcome);
 	}
+	steps
+		.into_iter()
+		.map(|((_, step), outcomes)| {
+			let sorted = |latency: fn(&Outcome) -> Option<f64>| {
+				let mut latencies: Vec<f64> =
+					outcomes.iter().filter_map(|outcome| latency(outcome)).collect();
+				latencies.sort_by(f64::total_cmp);
+				latencies
+			};
+			let (first, all) = (sorted(|outcome| outcome.first), sorted(|outcome| outcome.all));
+			format!(
+				"  {}: {} probes, {} on all replicas in time; all replicas p50 {} p90 {} p99 {} \
+				 max {}; first replica p50 {} p99 {}",
+				schedule.label(step),
+				outcomes.len(),
+				all.len(),
+				quantile(&all, 0.5),
+				quantile(&all, 0.9),
+				quantile(&all, 0.99),
+				quantile(&all, 1.0),
+				quantile(&first, 0.5),
+				quantile(&first, 0.99),
+			)
+		})
+		.collect()
 }
 
 fn quantile(sorted: &[f64], q: f64) -> String {
@@ -155,88 +171,54 @@ fn quantile(sorted: &[f64], q: f64) -> String {
 	}
 }
 
-/// Steps in run order, idle last.
-fn by_step(
-	latencies: &mut BTreeMap<Option<usize>, Latencies>,
-) -> Vec<(Option<usize>, &mut Latencies)> {
-	let mut steps: Vec<_> = latencies.iter_mut().map(|(step, l)| (*step, l)).collect();
-	steps.sort_by_key(|(step, _)| step.unwrap_or(usize::MAX));
-	steps
-}
-
 pub struct Tracker {
 	schedule: Schedule,
-	replication_factor: usize,
-	/// Probes inside their deadline.
-	pending: HashMap<Hash, Probe>,
-	/// Probes past their deadline or on all replicas: their topic.
-	settled: HashMap<Hash, usize>,
-	/// Per node, the probes its subscriptions reported stored.
-	stored: Vec<HashSet<Hash>>,
-	/// Delivery by load step, over the run and over the current progress interval.
-	run: BTreeMap<Option<usize>, Latencies>,
-	interval: BTreeMap<Option<usize>, Latencies>,
+	/// Every probe a node accepted. A settled probe stays, as the final check reads where it
+	/// arrived.
+	probes: HashMap<Hash, Probe>,
+	/// One per settled probe, in the order they settled.
+	outcomes: Vec<Outcome>,
+	/// How many outcomes the progress log has covered.
+	logged: usize,
 }
 
 impl Tracker {
-	pub fn new(nodes: usize, replication_factor: usize, schedule: Schedule) -> Self {
-		Self {
-			schedule,
-			replication_factor,
-			pending: HashMap::new(),
-			settled: HashMap::new(),
-			stored: vec![HashSet::new(); nodes],
-			run: BTreeMap::new(),
-			interval: BTreeMap::new(),
-		}
+	pub fn new(schedule: Schedule) -> Self {
+		Self { schedule, probes: HashMap::new(), outcomes: Vec::new(), logged: 0 }
 	}
 
 	fn arrived(&mut self, bench: &Bench, node: usize, hash: Hash, now: Instant) {
-		if !self.pending.contains_key(&hash) && !self.settled.contains_key(&hash) {
+		let Some(probe) = self.probes.get_mut(&hash) else { return };
+		if !probe.arrived.insert(node) || probe.settled {
 			return;
 		}
-		self.stored[node].insert(hash);
-		let Some(probe) = self.pending.get_mut(&hash) else { return };
-		if !probe.arrived.insert(node) {
-			return;
-		}
-		let (step, arrived) = (probe.step, probe.arrived.len());
 		let latency = now.saturating_duration_since(probe.submitted);
-		let label = self.schedule.label(step);
-		if arrived == 1 {
+		let label = self.schedule.label(probe.step);
+		if probe.arrived.len() == 1 {
 			bench.metrics.first_replica_latency(&label, latency);
-			for latencies in [&mut self.run, &mut self.interval] {
-				latencies.entry(step).or_default().first.push(latency.as_secs_f64());
-			}
+			probe.first = Some(latency.as_secs_f64());
 		}
-		if arrived == self.replication_factor {
-			let probe = self.pending.remove(&hash).expect("found above; qed");
+		if probe.arrived.len() == bench.replication_factor {
 			bench.metrics.all_replicas_latency(&label, latency);
 			bench.metrics.check("delivery", "ok", 1);
-			for latencies in [&mut self.run, &mut self.interval] {
-				let latencies = latencies.entry(step).or_default();
-				latencies.probes += 1;
-				latencies.complete += 1;
-				latencies.all.push(latency.as_secs_f64());
-			}
-			self.settled.insert(hash, probe.topic);
+			probe.settled = true;
+			self.outcomes.push(Outcome {
+				step: probe.step,
+				first: probe.first,
+				all: Some(latency.as_secs_f64()),
+			});
 		}
 	}
 
 	/// Settle the probes written more than `deadline` before `now` that missed a replica.
 	pub fn settle(&mut self, bench: &Bench, pool: &Pool, now: Instant, deadline: Duration) {
-		let due: Vec<Hash> = self
-			.pending
-			.iter()
-			.filter(|(_, probe)| now.saturating_duration_since(probe.submitted) >= deadline)
-			.map(|(hash, _)| *hash)
-			.collect();
-		for hash in due {
-			let probe = self.pending.remove(&hash).expect("collected from pending; qed");
-			bench.metrics.check("delivery", "violation", 1);
-			for latencies in [&mut self.run, &mut self.interval] {
-				latencies.entry(probe.step).or_default().probes += 1;
+		for (hash, probe) in &mut self.probes {
+			if probe.settled || now.saturating_duration_since(probe.submitted) < deadline {
+				continue;
 			}
+			probe.settled = true;
+			bench.metrics.check("delivery", "violation", 1);
+			self.outcomes.push(Outcome { step: probe.step, first: probe.first, all: None });
 			let missed: Vec<usize> = pool.replicas[probe.topic]
 				.iter()
 				.copied()
@@ -245,37 +227,27 @@ impl Tracker {
 			warn!(
 				"Probe {} on topic {} reached {}/{} replicas within {deadline:?}, written via {}: \
 				 missing on {:?}",
-				HexDisplay::from(&hash),
+				HexDisplay::from(hash),
 				HexDisplay::from(&pool.topics[probe.topic]),
 				probe.arrived.len(),
-				self.replication_factor,
+				bench.replication_factor,
 				bench.nodes[probe.entry].endpoint,
 				endpoints(bench, &missed),
 			);
-			self.settled.insert(hash, probe.topic);
 		}
 	}
 
-	/// Delivery in the progress interval, which then starts over.
+	/// Delivery of the probes settled since the last call, by load step.
 	fn progress(&mut self, bench: &Bench) -> String {
-		let mut text = String::new();
-		for (step, latencies) in by_step(&mut self.interval) {
-			let _ = write!(text, "\n  {}: {}", self.schedule.label(step), latencies.line());
-		}
-		self.interval.clear();
-		let _ = write!(text, "\n  {} violations so far", bench.metrics.violations());
-		text
+		let mut lines = lines(&self.schedule, &self.outcomes[self.logged..]);
+		self.logged = self.outcomes.len();
+		lines.push(format!("  {} violations so far", bench.metrics.violations()));
+		lines.join("\n")
 	}
 
 	/// Delivery over the run, by load step.
-	pub fn report(&mut self) -> String {
-		by_step(&mut self.run)
-			.into_iter()
-			.map(|(step, latencies)| {
-				format!("  {}: {}", self.schedule.label(step), latencies.line())
-			})
-			.collect::<Vec<_>>()
-			.join("\n")
+	pub fn report(&self) -> String {
+		lines(&self.schedule, &self.outcomes).join("\n")
 	}
 }
 
@@ -283,44 +255,32 @@ fn endpoints<'a>(bench: &'a Bench, nodes: &[usize]) -> Vec<&'a str> {
 	nodes.iter().map(|&node| bench.nodes[node].endpoint.as_str()).collect()
 }
 
-/// Keep `node`'s probe subscriptions open, resubscribing after a drop. `opened` reports the first
-/// attempt.
+/// Follow `node`'s probe `subscriptions`, opening them again after each drop.
 pub async fn watch(
 	bench: Arc<Bench>,
 	pool: Arc<Pool>,
 	tracker: Arc<Mutex<Tracker>>,
 	node: usize,
-	opened: oneshot::Sender<Result<()>>,
+	mut subscriptions: Vec<Subscription<StatementEvent>>,
 ) {
-	let mut opened = Some(opened);
 	loop {
-		match subscribe(&bench, &pool, node).await {
-			Ok(subscriptions) => {
-				match opened.take() {
-					Some(opened) => {
-						let _ = opened.send(Ok(()));
-					},
-					None => bench.metrics.resubscribed(),
-				}
-				follow(&bench, &tracker, node, subscriptions).await;
-				warn!(
-					"{} dropped its probe subscriptions; subscribing again changes its affinity \
-					 filter",
-					bench.nodes[node].endpoint
-				);
-			},
-			Err(e) => {
-				if let Some(opened) = opened.take() {
-					let _ = opened.send(Err(e));
-					return;
-				}
-			},
-		}
-		tokio::time::sleep(RESUBSCRIBE_BACKOFF).await;
+		follow(&bench, &tracker, node, subscriptions).await;
+		warn!(
+			"{} dropped its probe subscriptions; subscribing again changes its affinity filter",
+			bench.nodes[node].endpoint
+		);
+		subscriptions = loop {
+			tokio::time::sleep(RESUBSCRIBE_BACKOFF).await;
+			if let Ok(subscriptions) = subscribe(&bench, &pool, node).await {
+				break subscriptions;
+			}
+		};
+		bench.metrics.resubscribed();
 	}
 }
 
-async fn subscribe(
+/// Subscribe on `node` to the probe topics it is a replica of.
+pub async fn subscribe(
 	bench: &Bench,
 	pool: &Pool,
 	node: usize,
@@ -369,15 +329,11 @@ pub async fn submit(
 	probes: Probes,
 	schedule: Schedule,
 	started: Instant,
-	mut stop: watch::Receiver<bool>,
 ) {
 	let mut ticker = tokio::time::interval(probes.interval);
 	let topics = pool.topics.len() as u64;
 	for n in 0u64.. {
-		tokio::select! {
-			_ = ticker.tick() => {},
-			_ = stop.changed() => return,
-		}
+		ticker.tick().await;
 		let topic = (n % topics) as usize;
 		let entries = &pool.entries[topic];
 		let entry = entries[((n / topics) % entries.len() as u64) as usize];
@@ -391,7 +347,7 @@ pub async fn submit(
 		);
 		let hash = blake2_256(&statement.encode());
 		// Tracked before the write, as a replica may report the probe before the writer replies.
-		tracker.lock().await.pending.insert(
+		tracker.lock().await.probes.insert(
 			hash,
 			Probe {
 				topic,
@@ -399,6 +355,8 @@ pub async fn submit(
 				submitted: Instant::now(),
 				step: schedule.step_at(started.elapsed()),
 				arrived: HashSet::new(),
+				first: None,
+				settled: false,
 			},
 		);
 		let (bench, tracker) = (bench.clone(), tracker.clone());
@@ -410,7 +368,7 @@ pub async fn submit(
 				Ok(reply) => reply.to_string(),
 				Err(e) => format!("{e:#}"),
 			};
-			tracker.lock().await.pending.remove(&hash);
+			tracker.lock().await.probes.remove(&hash);
 			warn!(
 				"Probe {} not accepted by {}: {reply}",
 				HexDisplay::from(&hash),
@@ -426,21 +384,20 @@ pub async fn settle(
 	pool: Arc<Pool>,
 	tracker: Arc<Mutex<Tracker>>,
 	deadline: Duration,
-	mut stop: watch::Receiver<bool>,
 ) {
 	let mut ticker = tokio::time::interval(SETTLE_INTERVAL);
 	let mut logged = Instant::now();
 	loop {
-		tokio::select! {
-			_ = ticker.tick() => {},
-			_ = stop.changed() => return,
-		}
+		ticker.tick().await;
 		let now = Instant::now();
 		let mut tracker = tracker.lock().await;
 		tracker.settle(&bench, &pool, now, deadline);
 		if now.saturating_duration_since(logged) >= PROGRESS_INTERVAL {
 			logged = now;
-			info!("Probe delivery in the last {PROGRESS_INTERVAL:?}:{}", tracker.progress(&bench));
+			info!(
+				"Probes settled in the last {PROGRESS_INTERVAL:?}:\n{}",
+				tracker.progress(&bench)
+			);
 		}
 	}
 }
@@ -476,13 +433,13 @@ pub async fn final_check(bench: &Bench, pool: &Pool, tracker: &Mutex<Tracker>) -
 			},
 		};
 		let mut lost = Vec::new();
-		for (hash, &topic) in &tracker.settled {
-			if !pool.replicas[topic].contains(&node) {
+		for (hash, probe) in &tracker.probes {
+			if !pool.replicas[probe.topic].contains(&node) {
 				continue;
 			}
 			if held.contains(hash) {
 				ok += 1;
-			} else if tracker.stored[node].contains(hash) {
+			} else if probe.arrived.contains(&node) {
 				lost.push(hash);
 			} else {
 				undelivered.insert(*hash);
@@ -526,54 +483,73 @@ mod tests {
 		}
 	}
 
-	fn tracker(nodes: usize, replication_factor: usize) -> Tracker {
-		Tracker::new(nodes, replication_factor, Schedule(vec![Step { rate: 1, secs: 60 }]))
+	fn tracker() -> Tracker {
+		Tracker::new(Schedule(vec![Step { rate: 1, secs: 60 }]))
 	}
 
 	fn probe(submitted: Instant) -> Probe {
-		Probe { topic: 0, entry: 2, submitted, step: Some(0), arrived: HashSet::new() }
+		Probe {
+			topic: 0,
+			entry: 2,
+			submitted,
+			step: Some(0),
+			arrived: HashSet::new(),
+			first: None,
+			settled: false,
+		}
 	}
 
 	#[test]
 	fn probe_completes_on_its_last_replica() {
 		let bench = bench(2);
-		let mut tracker = tracker(3, 2);
+		let mut tracker = tracker();
 		let (hash, submitted) = ([1; 32], Instant::now());
-		tracker.pending.insert(hash, probe(submitted));
+		tracker.probes.insert(hash, probe(submitted));
 
 		tracker.arrived(&bench, 0, hash, submitted + Duration::from_secs(1));
 		// A replay reports the probe once more.
 		tracker.arrived(&bench, 0, hash, submitted + Duration::from_secs(2));
-		assert!(tracker.pending.contains_key(&hash));
+		assert!(!tracker.probes[&hash].settled);
 		assert_eq!(bench.metrics.deliveries_checked(), 0);
 
 		tracker.arrived(&bench, 1, hash, submitted + Duration::from_secs(3));
-		assert!(tracker.pending.is_empty());
-		assert_eq!(tracker.settled.get(&hash), Some(&0));
+		assert!(tracker.probes[&hash].settled);
 		assert_eq!(bench.metrics.deliveries_checked(), 1);
 		assert_eq!(bench.metrics.violations(), 0);
-		let latencies = &tracker.run[&Some(0)];
-		assert_eq!((latencies.probes, latencies.complete), (1, 1));
-		assert_eq!(latencies.first, vec![1.0]);
-		assert_eq!(latencies.all, vec![3.0]);
+		let [outcome] = &tracker.outcomes[..] else { panic!("one probe settled") };
+		assert_eq!((outcome.step, outcome.first, outcome.all), (Some(0), Some(1.0), Some(3.0)));
 	}
 
 	#[test]
 	fn unknown_statement_is_ignored() {
 		let bench = bench(2);
-		let mut tracker = tracker(3, 2);
+		let mut tracker = tracker();
 		tracker.arrived(&bench, 0, [7; 32], Instant::now());
-		assert!(tracker.stored[0].is_empty());
+		assert!(tracker.probes.is_empty());
 	}
 
 	#[test]
-	fn late_arrival_is_stored_for_the_final_check() {
+	fn late_arrival_is_kept_for_the_final_check() {
 		let bench = bench(2);
-		let mut tracker = tracker(3, 2);
-		tracker.settled.insert([1; 32], 0);
-		tracker.arrived(&bench, 1, [1; 32], Instant::now());
-		assert!(tracker.stored[1].contains(&[1; 32]));
-		assert!(tracker.run.is_empty());
+		let mut tracker = tracker();
+		let (hash, submitted) = ([1; 32], Instant::now());
+		tracker.probes.insert(hash, Probe { settled: true, ..probe(submitted) });
+		tracker.arrived(&bench, 1, hash, submitted + Duration::from_secs(90));
+		assert!(tracker.probes[&hash].arrived.contains(&1));
+		assert!(tracker.outcomes.is_empty());
+		assert_eq!(bench.metrics.deliveries_checked(), 0);
+	}
+
+	#[test]
+	fn report_orders_the_steps_and_puts_idle_last() {
+		let schedule = Schedule(vec![Step { rate: 5, secs: 60 }, Step { rate: 9, secs: 60 }]);
+		let outcome = |step, all| Outcome { step, first: Some(0.5), all };
+		let outcomes =
+			[outcome(None, Some(1.0)), outcome(Some(1), None), outcome(Some(0), Some(2.0))];
+		let lines = lines(&schedule, &outcomes);
+		assert!(lines[0].starts_with("  1:5/s: 1 probes, 1 on all replicas in time"));
+		assert!(lines[1].starts_with("  2:9/s: 1 probes, 0 on all replicas in time"));
+		assert!(lines[2].starts_with("  idle: 1 probes, 1 on all replicas in time"));
 	}
 
 	#[test]

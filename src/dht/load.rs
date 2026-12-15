@@ -28,7 +28,7 @@ use std::{
 	sync::Arc,
 	time::{Duration, Instant},
 };
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::Semaphore;
 
 /// How often the load tops up the statements due so far.
 const PACE: Duration = Duration::from_millis(10);
@@ -106,15 +106,12 @@ pub struct Load {
 	pub max_in_flight: usize,
 }
 
-pub async fn run(bench: Arc<Bench>, load: Load, started: Instant, mut stop: watch::Receiver<bool>) {
+pub async fn run(bench: Arc<Bench>, load: Load, started: Instant) {
 	let in_flight = Arc::new(Semaphore::new(load.max_in_flight));
 	let mut ticker = tokio::time::interval(PACE);
 	let mut sent = 0u64;
 	loop {
-		tokio::select! {
-			_ = ticker.tick() => {},
-			_ = stop.changed() => return,
-		}
+		ticker.tick().await;
 		let elapsed = started.elapsed();
 		let due = load.schedule.due_at(elapsed);
 		let last_second = due - load.schedule.due_at(elapsed.saturating_sub(MAX_LAG));
@@ -193,6 +190,16 @@ mod tests {
 	#[test]
 	fn backlog_beyond_the_last_second_is_skipped() {
 		assert_eq!(resume_from(700, 1_000, 100), (900, 200));
+	}
+
+	#[test]
+	fn step_down_keeps_the_last_second_of_both_steps() {
+		let schedule = schedule();
+		let elapsed = Duration::from_millis(10_500);
+		let due = schedule.due_at(elapsed);
+		let last_second = due - schedule.due_at(elapsed.saturating_sub(MAX_LAG));
+		assert_eq!(last_second, 60);
+		assert_eq!(resume_from(due - 60, due, last_second), (due - 60, 0));
 	}
 
 	#[test]

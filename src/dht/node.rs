@@ -18,7 +18,7 @@
 
 //! Statement nodes as the bench sees them: an RPC client and the key the DHT ranks the node by.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use codec::Encode;
 use jsonrpsee::{
 	core::client::{ClientT, Subscription, SubscriptionClientT},
@@ -71,15 +71,12 @@ impl Node {
 	}
 
 	/// The client of `connection`, reconnected first if it dropped, e.g. when the node restarted.
-	/// One caller reconnects and the others fail at once: queueing behind a node that does not
-	/// answer would hold the in-flight slots of the whole load.
 	async fn client(&self, connection: &RwLock<Arc<WsClient>>) -> Result<Arc<WsClient>> {
-		let reconnecting = || anyhow!("{} is reconnecting", self.endpoint);
-		let current = connection.try_read().map_err(|_| reconnecting())?.clone();
+		let current = connection.read().await.clone();
 		if current.is_connected() {
 			return Ok(current);
 		}
-		let mut client = connection.try_write().map_err(|_| reconnecting())?;
+		let mut client = connection.write().await;
 		if !client.is_connected() {
 			*client = Arc::new(connect(&self.endpoint).await?);
 		}
@@ -89,6 +86,9 @@ impl Node {
 	/// Submit `statement` and return the node's reply as JSON, so that a status or a rejection
 	/// reason unknown to the pinned `sp-statement-store` is still told from an RPC failure.
 	pub async fn submit(&self, statement: &Statement) -> Result<Value> {
+		// A submission fails at once while another one reconnects: queueing behind a node that
+		// does not answer would hold the in-flight slots of the whole load.
+		ensure!(self.requests.try_read().is_ok(), "{} is reconnecting", self.endpoint);
 		let encoded: Bytes = statement.encode().into();
 		self.client(&self.requests)
 			.await?
@@ -138,7 +138,8 @@ impl Node {
 	}
 }
 
-/// The `status` of a `statement_submit` reply: `new`, `known`, `rejected` or `invalid`.
+/// The `status` of a `statement_submit` reply as the node names it, e.g. `new`, `known`,
+/// `rejected` or `invalid`, and `unknown` for a reply without one.
 pub fn status(reply: &Value) -> &str {
 	reply.get("status").and_then(Value::as_str).unwrap_or("unknown")
 }

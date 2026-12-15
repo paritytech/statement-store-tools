@@ -24,7 +24,7 @@ pub mod metrics;
 pub mod node;
 pub mod probes;
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use clap::Parser;
 use load::{Schedule, Step};
 use log::{info, warn};
@@ -37,7 +37,7 @@ use std::{
 	sync::Arc,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::{sync::Mutex, task::JoinHandle};
 
 /// Time the nodes get to advertise their new affinity filters before the load starts.
 const FILTER_SETTLE: Duration = Duration::from_secs(10);
@@ -201,6 +201,15 @@ fn unix_now() -> u64 {
 		.as_secs()
 }
 
+/// Stop `task` and wait until it is gone. A task that panicked fails the run.
+async fn stop(task: JoinHandle<()>) -> Result<()> {
+	task.abort();
+	match task.await {
+		Err(e) if e.is_panic() => Err(e.into()),
+		_ => Ok(()),
+	}
+}
+
 pub async fn run(args: Args) -> Result<()> {
 	args.validate()?;
 	let nodes =
@@ -242,26 +251,24 @@ pub async fn run(args: Args) -> Result<()> {
 	// Subscribe while the stores are empty: each subscription makes the node's peers replay their
 	// stores to it.
 	let pool = Arc::new(probes::Pool::new(&bench, args.probe_topics));
-	let tracker = Arc::new(Mutex::new(probes::Tracker::new(
-		bench.nodes.len(),
-		args.replication_factor,
-		schedule.clone(),
-	)));
-	let (mut watchers, mut opened) = (Vec::new(), Vec::new());
-	for node in pool.watched() {
-		let (tx, rx) = oneshot::channel();
-		watchers.push(tokio::spawn(probes::watch(
-			bench.clone(),
-			pool.clone(),
-			tracker.clone(),
-			node,
-			tx,
-		)));
-		opened.push(rx);
-	}
-	for rx in opened {
-		rx.await.map_err(|_| anyhow!("a probe watcher exited before subscribing"))??;
-	}
+	let tracker = Arc::new(Mutex::new(probes::Tracker::new(schedule.clone())));
+	let subscriptions = futures::future::try_join_all(
+		pool.watched().map(|node| probes::subscribe(&bench, &pool, node)),
+	)
+	.await?;
+	let watchers: Vec<_> = pool
+		.watched()
+		.zip(subscriptions)
+		.map(|(node, subscriptions)| {
+			tokio::spawn(probes::watch(
+				bench.clone(),
+				pool.clone(),
+				tracker.clone(),
+				node,
+				subscriptions,
+			))
+		})
+		.collect();
 	info!(
 		"Run {run_id}: {} nodes, K={}, probes subscribed on {} nodes; load steps {} of {} B from \
 		 {} accounts, then probes alone until {}s",
@@ -282,8 +289,7 @@ pub async fn run(args: Args) -> Result<()> {
 
 	let started = Instant::now();
 	let deadline = Duration::from_secs(args.probe_deadline_secs);
-	let (stop_tx, stop_rx) = watch::channel(false);
-	let tasks = vec![
+	let writers = [
 		tokio::spawn(load::run(
 			bench.clone(),
 			load::Load {
@@ -294,7 +300,6 @@ pub async fn run(args: Args) -> Result<()> {
 				max_in_flight: args.max_in_flight,
 			},
 			started,
-			stop_rx.clone(),
 		)),
 		tokio::spawn(probes::submit(
 			bench.clone(),
@@ -308,32 +313,21 @@ pub async fn run(args: Args) -> Result<()> {
 			},
 			schedule,
 			started,
-			stop_rx,
 		)),
 	];
 	// Settling outlives the writes by one deadline, so the last probes get the same deadline.
-	let (settle_stop_tx, settle_stop_rx) = watch::channel(false);
-	let settle = tokio::spawn(probes::settle(
-		bench.clone(),
-		pool.clone(),
-		tracker.clone(),
-		deadline,
-		settle_stop_rx,
-	));
+	let settle =
+		tokio::spawn(probes::settle(bench.clone(), pool.clone(), tracker.clone(), deadline));
 
 	tokio::select! {
 		_ = tokio::time::sleep(Duration::from_secs(args.duration_secs)) => {},
 		_ = tokio::signal::ctrl_c() => info!("Interrupted"),
 	}
-	stop_tx.send(true).map_err(|_| anyhow!("every task exited before the stop"))?;
-	for task in tasks {
-		task.await?;
+	for writer in writers {
+		stop(writer).await?;
 	}
 	tokio::time::sleep(deadline).await;
-	settle_stop_tx
-		.send(true)
-		.map_err(|_| anyhow!("probe settling exited before the stop"))?;
-	settle.await?;
+	stop(settle).await?;
 	tracker.lock().await.settle(&bench, &pool, Instant::now(), deadline);
 	let final_read = probes::final_check(&bench, &pool, &tracker).await;
 	let report = tracker.lock().await.report();
