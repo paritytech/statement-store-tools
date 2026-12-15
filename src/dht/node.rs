@@ -18,10 +18,10 @@
 
 //! Statement nodes as the bench sees them: an RPC client and the key the DHT ranks the node by.
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use codec::Encode;
 use jsonrpsee::{
-	core::client::{ClientT, Subscription, SubscriptionClientT},
+	core::client::{ClientT, Error as ClientError, Subscription, SubscriptionClientT},
 	rpc_params,
 	ws_client::{WsClient, WsClientBuilder},
 };
@@ -43,6 +43,22 @@ pub struct Node {
 	/// Kept apart from `requests`: the node drops a subscription whose events back up behind the
 	/// load's replies.
 	subscriptions: RwLock<Arc<WsClient>>,
+}
+
+/// Why a submission brought no reply with a status.
+#[derive(Debug)]
+pub enum SubmitError {
+	/// The node answered with a JSON-RPC error, as it does for an internal error of its store.
+	Refused(anyhow::Error),
+	/// The node did not answer, as when it restarts.
+	Rpc(anyhow::Error),
+}
+
+impl std::fmt::Display for SubmitError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let (Self::Refused(error) | Self::Rpc(error)) = self;
+		write!(f, "{error:#}")
+	}
 }
 
 async fn connect(endpoint: &str) -> Result<WsClient> {
@@ -85,16 +101,25 @@ impl Node {
 
 	/// Submit `statement` and return the node's reply as JSON, so that a status or a rejection
 	/// reason unknown to the pinned `sp-statement-store` is still told from an RPC failure.
-	pub async fn submit(&self, statement: &Statement) -> Result<Value> {
+	pub async fn submit(&self, statement: &Statement) -> Result<Value, SubmitError> {
 		// A submission fails at once while another one reconnects: queueing behind a node that
 		// does not answer would hold the in-flight slots of the whole load.
-		ensure!(self.requests.try_read().is_ok(), "{} is reconnecting", self.endpoint);
+		if self.requests.try_read().is_err() {
+			return Err(SubmitError::Rpc(anyhow!("{} is reconnecting", self.endpoint)));
+		}
 		let encoded: Bytes = statement.encode().into();
 		self.client(&self.requests)
-			.await?
+			.await
+			.map_err(SubmitError::Rpc)?
 			.request("statement_submit", rpc_params![encoded])
 			.await
-			.map_err(|e| anyhow!("statement_submit failed on {}: {e}", self.endpoint))
+			.map_err(|e| {
+				let error = anyhow!("statement_submit failed on {}: {e}", self.endpoint);
+				match e {
+					ClientError::Call(_) => SubmitError::Refused(error),
+					_ => SubmitError::Rpc(error),
+				}
+			})
 	}
 
 	pub async fn subscribe(&self, filter: TopicFilter) -> Result<Subscription<StatementEvent>> {

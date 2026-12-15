@@ -28,13 +28,17 @@ use anyhow::{ensure, Result};
 use clap::Parser;
 use load::{Schedule, Step};
 use log::{info, warn};
+use metrics::Check;
 use sc_statement_store::test_utils::get_keypair;
 use sp_core::{blake2_256, sr25519};
 use sp_statement_store::Statement;
 use std::{
 	collections::HashSet,
 	net::SocketAddr,
-	sync::{atomic::AtomicU64, Arc},
+	sync::{
+		atomic::{AtomicU64, Ordering},
+		Arc,
+	},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -121,6 +125,12 @@ impl Args {
 			"the load and the probes need accounts"
 		);
 		ensure!(
+			self.load_accounts.checked_add(self.probe_accounts).is_some(),
+			"{} load and {} probe accounts are more than the account index holds",
+			self.load_accounts,
+			self.probe_accounts
+		);
+		ensure!(
 			self.probe_topics > 0 && self.probe_interval_ms > 0,
 			"the probes need topics and an interval"
 		);
@@ -150,7 +160,8 @@ impl Args {
 			self.probe_expiry_secs
 		);
 		// Nothing may be evicted: a node holds K/N of an account's load, but all of a probe
-		// account's probes, as such an account may write to one topic only.
+		// account's probes, as such an account can end up writing to a single topic, e.g. when the
+		// topic count divides the account count.
 		let load_share = self.replication_factor as f64 / nodes as f64;
 		let probes = self.duration_secs * 1_000 / self.probe_interval_ms;
 		for (class, statements, accounts, share) in [
@@ -178,8 +189,9 @@ pub struct Bench {
 	pub run_id: u64,
 }
 
-/// A signed statement on `topic`, valid for `validity`, filled with `size` bytes. `seq` orders the
-/// account's statements: the lowest one is evicted first once its allowance is reached.
+/// A signed statement on `topic`, valid for `validity`, filled with `size` bytes. The expiry time,
+/// then `seq`, order the account's statements: the lowest one is evicted first once its allowance
+/// is reached.
 pub fn build_statement(
 	key: &sr25519::Pair,
 	topic: [u8; 32],
@@ -242,6 +254,7 @@ pub async fn run(args: Args) -> Result<()> {
 		run_id,
 	});
 	let schedule = Schedule(args.load_steps.clone());
+	let deadline = Duration::from_secs(args.probe_deadline_secs);
 
 	let metrics_task = {
 		let bench = bench.clone();
@@ -256,7 +269,11 @@ pub async fn run(args: Args) -> Result<()> {
 	// Subscribe while the stores are empty: each subscription makes the node's peers replay their
 	// stores to it.
 	let pool = Arc::new(probes::Pool::new(&bench, args.probe_topics));
-	let tracker = Arc::new(Mutex::new(probes::Tracker::new(bench.nodes.len(), schedule.clone())));
+	let tracker = Arc::new(Mutex::new(probes::Tracker::new(
+		bench.nodes.iter().map(|node| node.endpoint.clone()).collect(),
+		schedule.clone(),
+		deadline,
+	)));
 	let subscriptions = futures::future::try_join_all(
 		pool.watched().map(|node| probes::subscribe(&bench, &pool, node)),
 	)
@@ -299,7 +316,6 @@ pub async fn run(args: Args) -> Result<()> {
 	tokio::time::sleep(FILTER_SETTLE).await;
 
 	let started = Instant::now();
-	let deadline = Duration::from_secs(args.probe_deadline_secs);
 	let accepted: Arc<Vec<AtomicU64>> =
 		Arc::new(schedule.0.iter().map(|_| AtomicU64::new(0)).collect());
 	let writers = [
@@ -330,8 +346,7 @@ pub async fn run(args: Args) -> Result<()> {
 		)),
 	];
 	// Settling outlives the writes by one deadline, so the last probes get the same deadline.
-	let settle =
-		tokio::spawn(probes::settle(bench.clone(), pool.clone(), tracker.clone(), deadline));
+	let settle = tokio::spawn(probes::settle(bench.clone(), pool.clone(), tracker.clone()));
 
 	let interrupted = tokio::select! {
 		_ = tokio::time::sleep(Duration::from_secs(args.duration_secs)) => false,
@@ -345,11 +360,11 @@ pub async fn run(args: Args) -> Result<()> {
 	}
 	tokio::time::sleep(deadline).await;
 	stop(settle).await?;
-	tracker.lock().await.settle(&bench, &pool, Instant::now(), deadline);
+	tracker.lock().await.settle(&bench, &pool, Instant::now());
 	let final_read = probes::final_check(&bench, &pool, &tracker).await;
 	let (report, catch_up) = {
 		let tracker = tracker.lock().await;
-		(tracker.report(), tracker.catch_up_report(&bench, Instant::now()))
+		(tracker.report(), tracker.catch_up_report(Instant::now()))
 	};
 	for watcher in watchers {
 		stop(watcher).await?;
@@ -370,11 +385,23 @@ pub async fn run(args: Args) -> Result<()> {
 	ensure!(violations == 0, "run {run_id} ended with {violations} violations");
 	ensure!(final_read, "run {run_id}: the final check could not read every watched node");
 	ensure!(bench.metrics.deliveries_checked() > 0, "run {run_id} checked no probe delivery");
+	let owed = match bench.metrics.count(Check::FinalCatchingUp) {
+		0 => String::new(),
+		owed => format!(", {owed} probes still owed by replicas that were offline"),
+	};
 	if interrupted {
-		info!("Run {run_id} was interrupted before its end, without violations so far");
-	} else {
-		info!("Run {run_id} ended without violations");
+		info!("Run {run_id} was interrupted before its end, without violations so far{owed}");
+		return Ok(());
 	}
+	// Probes that pass while the nodes take no load say nothing about delivery under that load.
+	for (idx, step) in schedule.0.iter().enumerate() {
+		ensure!(
+			step.rate == 0 || step.secs == 0 || accepted[idx].load(Ordering::Relaxed) > 0,
+			"run {run_id}: the nodes accepted no statement of load step {}",
+			schedule.label(Some(idx))
+		);
+	}
+	info!("Run {run_id} ended without violations{owed}");
 	Ok(())
 }
 
@@ -430,8 +457,21 @@ mod tests {
 
 	#[test]
 	fn zero_bounds_are_refused() {
-		for flag in ["--max-in-flight", "--replication-factor", "--probe-deadline-secs"] {
+		for flag in [
+			"--max-in-flight",
+			"--replication-factor",
+			"--probe-deadline-secs",
+			"--load-accounts",
+			"--probe-accounts",
+			"--probe-topics",
+			"--probe-interval-ms",
+		] {
 			assert!(args(&[flag, "0"]).validate().is_err(), "{flag}");
 		}
+	}
+
+	#[test]
+	fn accounts_beyond_the_index_are_refused() {
+		assert!(args(&["--load-accounts", "4294967295"]).validate().is_err());
 	}
 }

@@ -4,10 +4,11 @@ CLI tools for benchmarking statement store latency at scale. The ring-topology b
 (`statement-latency-bench`) measures aggregate cohort latency; the per-node binary
 (`statement-ops-bench`) measures individual RPC operations on specific nodes.
 
-This crate produces three binaries:
+This crate produces four binaries:
 - **`setup-allowances`** — one-shot provisioning of on-chain statement allowances via Sudo
 - **`statement-latency-bench`** — cohort/ring-topology latency benchmark
 - **`statement-ops-bench`** — per-node operation benchmark (submit / propagation / subscribe / loop / query) plus account-quota admin (show-quota / set-quota)
+- **`statement-dht-bench`** — stepped load on a v2 DHT network with a delivery and placement check
 
 ## Building
 
@@ -487,11 +488,14 @@ Checks:
 - **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`. A replica that
   was offline at some point since the probe was written is excused, and the probe counts as
   `excused` when only such replicas miss it.
-- **Restart.** A node is offline from the moment its subscriptions drop until they are open again
-  and have replayed its store. The replay must hold every probe that the node had stored.
+- **Restart.** A node is offline from the moment its connection drops until its subscriptions are
+  open again and have replayed its store. The replay must hold every probe that the node had
+  stored. A subscription that breaks while the node stays up, because the bench read it too slowly
+  or an event did not decode, excuses nothing: the bench logs the cause and subscribes again.
 - **Final.** At the end every node is read through a second subscription to the same topics, which
   leaves its filter unchanged while the first one is open. A probe gone from a replica that had
-  stored it is `lost`, and one that a replica never stored although it was online is `undelivered`.
+  stored it is `lost`, and one that a replica never stored although it stayed online from the
+  probe's write to its deadline is `undelivered`.
   Both fail the run. A probe that a restarted replica still misses is `catching_up` and fails
   nothing. A probe that a replica stores although its subscription never reported it is
   `unreported`: the subscription of that node went silent, so the delivery violations that name
@@ -508,9 +512,10 @@ which nobody subscribes to, travel by the DHT routing only, and the bench does n
 land.
 
 Accounts: load `0..load_accounts`, then the probe accounts. Provision all of them with the same
-allowance, above what a node holds per account (the bench refuses to start otherwise): the K/N
-share of an account's load, and all of a probe account's probes, as an account may keep writing to
-one probe topic.
+allowance, above what a node holds per account: the K/N share of an account's load, and all of a
+probe account's probes, as an account may keep writing to one probe topic. The bench refuses to
+start when the allowance count is too small. It does not know the allowance size, and a size that
+is too small shows up as rejected statements.
 
 ```bash
 setup-allowances \
@@ -555,18 +560,20 @@ Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
 
 | Metric | Meaning |
 | --- | --- |
-| `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply |
+| `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply: its status, `error` for a JSON-RPC error, `rpc_error` for no reply |
 | `statement_dht_load_skipped_total` | Load the bench skipped after falling more than a second behind |
 | `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `violation`) per probe; `restart` (`ok`, `violation`) per probe that a returned node had stored; `final` (`ok`, `lost`, `catching_up`, `unreported`) per probe and replica, `undelivered` per probe |
 | `statement_dht_resubscriptions_total` | Probe subscriptions opened again after a node dropped them |
 | `statement_dht_probe_first_replica_seconds{step}` | Probe submission to its storage on the first replica |
 | `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
 
-The run refuses to start if two endpoints lead to the same node. A delivery violation is logged
-with the probe hash, its topic and the nodes involved. The final check logs the lost probes as a
-count per node and the undelivered probes as one count, each with one example hash. At the end the
-run logs every metric series except the histogram buckets and exits with an error if
-any check failed, if a node answered a statement with anything but `new` or `known` (e.g.
-`rejected` by a full store), if the final check could not read every node, or if no probe was
-checked at all. A submission that fails as an RPC error fails nothing, as a write to a node that
-restarts ends this way.
+The run refuses to start if two endpoints lead to the same node, if the endpoints do not outnumber
+K, or if the metrics server does not start. A delivery violation is logged with the probe hash, its
+topic and the nodes involved. The final check logs the lost probes as a count per node and the
+undelivered probes as one count, each with one example hash. At the end the run logs every metric
+series except the histogram buckets and exits with an error if any check failed, if a node answered
+a statement with anything but `new` or `known` (e.g. `rejected` by a full store, or a JSON-RPC
+error), if the final check could not read every node, if no probe was checked at all, or if the
+nodes accepted no statement of a load step. A submission that gets no reply fails nothing, as a
+write to a node that restarts ends this way. An interrupted run still waits one probe deadline and
+makes the final check, and it skips only the check of the load steps.

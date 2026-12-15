@@ -18,7 +18,7 @@
 
 //! Prometheus metrics of `statement-dht-bench`.
 
-use super::node::status;
+use super::node::{status, SubmitError};
 use anyhow::Result;
 use serde_json::Value;
 use std::{
@@ -34,6 +34,55 @@ use substrate_prometheus_endpoint::{
 const LATENCY_BUCKETS: [f64; 12] =
 	[0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0];
 
+/// The result of one probe check.
+#[derive(Clone, Copy, Debug)]
+pub enum Check {
+	DeliveryOk,
+	DeliveryExcused,
+	DeliveryViolation,
+	RestartOk,
+	RestartViolation,
+	FinalOk,
+	FinalLost,
+	FinalCatchingUp,
+	FinalUnreported,
+	FinalUndelivered,
+}
+
+impl Check {
+	/// The `check` and `result` labels of its series.
+	fn labels(self) -> [&'static str; 2] {
+		match self {
+			Self::DeliveryOk => ["delivery", "ok"],
+			Self::DeliveryExcused => ["delivery", "excused"],
+			Self::DeliveryViolation => ["delivery", "violation"],
+			Self::RestartOk => ["restart", "ok"],
+			Self::RestartViolation => ["restart", "violation"],
+			Self::FinalOk => ["final", "ok"],
+			Self::FinalLost => ["final", "lost"],
+			Self::FinalCatchingUp => ["final", "catching_up"],
+			Self::FinalUnreported => ["final", "unreported"],
+			Self::FinalUndelivered => ["final", "undelivered"],
+		}
+	}
+
+	/// Whether it fails the run.
+	fn fails(self) -> bool {
+		match self {
+			Self::DeliveryViolation |
+			Self::RestartViolation |
+			Self::FinalLost |
+			Self::FinalUndelivered => true,
+			Self::DeliveryOk |
+			Self::DeliveryExcused |
+			Self::RestartOk |
+			Self::FinalOk |
+			Self::FinalCatchingUp |
+			Self::FinalUnreported => false,
+		}
+	}
+}
+
 pub struct Metrics {
 	registry: Registry,
 	submit: CounterVec<U64>,
@@ -45,6 +94,8 @@ pub struct Metrics {
 	/// Submissions that a node answered with anything but `new` or `known`, whatever the status
 	/// is called.
 	refused: AtomicU64,
+	/// Probe checks that ended with a result that fails the run.
+	failed: AtomicU64,
 }
 
 fn counter_vec(
@@ -107,6 +158,7 @@ impl Metrics {
 				"Time from a probe's submission to its storage on all K replicas, by load step.",
 			)?,
 			refused: AtomicU64::new(0),
+			failed: AtomicU64::new(0),
 			registry,
 		})
 	}
@@ -117,10 +169,11 @@ impl Metrics {
 			.map_err(|e| anyhow::anyhow!("prometheus exposition server failed: {e}"))
 	}
 
-	pub fn submit(&self, class: &str, result: &Result<Value>) {
+	pub fn submit(&self, class: &str, result: &Result<Value, SubmitError>) {
 		let result = match result {
 			Ok(reply) => status(reply),
-			Err(_) => "rpc_error",
+			Err(SubmitError::Refused(_)) => "error",
+			Err(SubmitError::Rpc(_)) => "rpc_error",
 		};
 		self.submit.with_label_values(&[class, result]).inc();
 		// An RPC error is no refusal: writes to a node that restarts fail this way.
@@ -133,8 +186,16 @@ impl Metrics {
 		self.load_skipped.inc_by(count);
 	}
 
-	pub fn check(&self, check: &str, result: &str, count: u64) {
-		self.checks.with_label_values(&[check, result]).inc_by(count);
+	pub fn check(&self, check: Check, count: u64) {
+		self.checks.with_label_values(&check.labels()).inc_by(count);
+		if check.fails() {
+			self.failed.fetch_add(count, Ordering::Relaxed);
+		}
+	}
+
+	/// How many times `check` was counted.
+	pub fn count(&self, check: Check) -> u64 {
+		self.checks.with_label_values(&check.labels()).get()
 	}
 
 	pub fn resubscribed(&self) {
@@ -166,24 +227,15 @@ impl Metrics {
 
 	/// Probes checked for delivery, whatever the result.
 	pub fn deliveries_checked(&self) -> u64 {
-		["ok", "excused", "violation"]
-			.iter()
-			.map(|result| self.checks.with_label_values(&["delivery", result]).get())
+		[Check::DeliveryOk, Check::DeliveryExcused, Check::DeliveryViolation]
+			.into_iter()
+			.map(|check| self.count(check))
 			.sum()
 	}
 
 	/// Outcomes that fail the run: a failed probe check, and a submission that a node refused.
 	pub fn violations(&self) -> u64 {
-		let checks = [
-			("delivery", "violation"),
-			("restart", "violation"),
-			("final", "lost"),
-			("final", "undelivered"),
-		]
-		.iter()
-		.map(|(check, result)| self.checks.with_label_values(&[check, result]).get())
-		.sum::<u64>();
-		checks + self.refused.load(Ordering::Relaxed)
+		self.failed.load(Ordering::Relaxed) + self.refused.load(Ordering::Relaxed)
 	}
 }
 
@@ -195,31 +247,32 @@ mod tests {
 	#[test]
 	fn violations_count_each_failing_outcome() {
 		let metrics = Metrics::new().unwrap();
-		metrics.check("delivery", "violation", 1);
-		metrics.check("final", "lost", 1);
-		metrics.check("final", "undelivered", 1);
+		metrics.check(Check::DeliveryViolation, 1);
+		metrics.check(Check::FinalLost, 1);
+		metrics.check(Check::FinalUndelivered, 1);
 		metrics.submit("load", &Ok(json!({ "status": "rejected", "reason": "storeFull" })));
 		metrics.submit("probe", &Ok(json!({ "status": "rejected", "reason": "trackFull" })));
 		assert_eq!(metrics.violations(), 5);
-		metrics.check("restart", "violation", 2);
+		metrics.check(Check::RestartViolation, 2);
 		metrics.submit("load", &Ok(json!({ "status": "invalid", "reason": "badProof" })));
 		metrics.submit("load", &Ok(json!("a reply without a status")));
-		assert_eq!(metrics.violations(), 9);
+		metrics.submit("load", &Err(SubmitError::Refused(anyhow::anyhow!("internal error"))));
+		assert_eq!(metrics.violations(), 10);
 		assert_eq!(metrics.deliveries_checked(), 1);
 	}
 
 	#[test]
 	fn other_outcomes_are_no_violations() {
 		let metrics = Metrics::new().unwrap();
-		metrics.check("delivery", "ok", 1);
-		metrics.check("delivery", "excused", 1);
-		metrics.check("restart", "ok", 1);
-		metrics.check("final", "ok", 1);
-		metrics.check("final", "catching_up", 1);
-		metrics.check("final", "unreported", 1);
+		metrics.check(Check::DeliveryOk, 1);
+		metrics.check(Check::DeliveryExcused, 1);
+		metrics.check(Check::RestartOk, 1);
+		metrics.check(Check::FinalOk, 1);
+		metrics.check(Check::FinalCatchingUp, 1);
+		metrics.check(Check::FinalUnreported, 1);
 		metrics.submit("load", &Ok(json!({ "status": "new" })));
 		metrics.submit("load", &Ok(json!({ "status": "known" })));
-		metrics.submit("load", &Err(anyhow::anyhow!("connection closed")));
+		metrics.submit("load", &Err(SubmitError::Rpc(anyhow::anyhow!("connection closed"))));
 		assert_eq!(metrics.violations(), 0);
 		assert_eq!(metrics.deliveries_checked(), 2);
 	}
