@@ -143,8 +143,8 @@ pub async fn run(bench: Arc<Bench>, load: Load, started: Instant) {
 }
 
 /// Where to resume from `sent` when `due` statements are due: a backlog beyond `max_backlog`, the
-/// load of the last second, is skipped instead of burst out, so the offered rate stays the
-/// configured one. Returns the resume point and the number skipped.
+/// load of the last second, is skipped instead of burst out, so a catch-up burst never exceeds
+/// one second of load. Returns the resume point and the number skipped.
 fn resume_from(sent: u64, due: u64, max_backlog: u64) -> (u64, u64) {
 	let skipped = due.saturating_sub(sent).saturating_sub(max_backlog);
 	(sent + skipped, skipped)

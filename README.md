@@ -466,31 +466,32 @@ the account can submit statements again.
 ## DHT Benchmark (`statement-dht-bench`)
 
 Loads a v2 DHT statement network step by step and times how long a statement takes to reach its K
-XOR-closest nodes, and checks that it stays there, across node restarts too. Nothing expires during
+XOR-closest nodes, and checks at the end that every replica still holds it. Nothing expires during
 a run, so every node's store grows by its K/N share of the load.
 
 Traffic:
 
 - **Load.** The accounts submit in turn, round-robin over the nodes, each statement on a fresh
   topic and without a channel. The rate follows `--load-steps` and stops after the last step.
-- **Probes.** Five per second from their own accounts, rotating over a fixed pool of 200 topics,
-  each written through a node that is not a replica of its topic.
+- **Probes.** By default five per second from their own accounts, rotating over a fixed pool of 200
+  topics, each written through a node that is not a replica of its topic.
 
 Before the load starts, every node subscribes to the pool topics it is a replica of, and the
 subscriptions stay open for the whole run. A topic subscription changes the node's affinity filter,
 and on every filter change its peers replay their whole stores to it, so the subscriptions open
-while the stores are empty. A bench restart mid-run or a dropped subscription costs each affected
-node such a replay, and so does the bench's exit.
+while the stores are empty. A node restart or a dropped subscription costs that node such a replay,
+and the bench's exit costs every node one.
 
 Checks:
 
 - **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`.
 - **Final.** At the end every node is read through a second subscription to the same topics, which
-  leaves its filter unchanged. A probe gone from a replica that had stored it is `lost`, and one a
+  leaves its filter unchanged while the first one is open. A probe gone from a replica that had stored it is `lost`, and one a
   replica never stored is `undelivered`. Both fail the run.
 
-A node that restarts mid-run is not excused: the probes it misses while away count as delivery
-violations, and the final check tells whether it stored them later and kept the ones it had.
+A node that restarts mid-run gets no special treatment: the probes that it misses while away count
+as delivery violations, and the final check tells whether it stored them later and kept the ones
+that it had.
 
 The probes measure the best case. A replica subscribed to a topic advertises it, so its peers send
 it the probes of that topic even where the DHT routing alone would miss it. The load statements,
@@ -526,8 +527,9 @@ new statements (`StoreFull`) instead of evicting old ones, and the node defaults
 statements and 2 GiB, so run the nodes with room for the busiest one, e.g.
 `--statement-store-max-total-statements 16000000 --statement-store-max-total-size 21474836480`.
 
-Every minute the run logs the probe delivery of that minute per load step, and at the end the
-delivery over the whole run, in this shape:
+Every minute the run logs the delivery of the probes that settled in that minute, one line per load
+step and one `idle` line for the probes written after the load, then the violation count so far. At
+the end it logs the same lines for the whole run, in this shape:
 
 ```text
   <step>:<rate>/s: <n> probes, <n> on all replicas in time; all replicas p50 <s> p90 <s> p99 <s> max <s>; first replica p50 <s> p99 <s>
@@ -545,7 +547,8 @@ Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
 | `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
 
 The run refuses to start if two endpoints lead to the same node. A delivery violation is logged
-with the probe hash, its topic and the nodes involved; the final check logs a count per node with
-one example hash. At the end the run logs every metric series and exits with an error if
+with the probe hash, its topic and the nodes involved. The final check logs the lost probes as a
+count per node and the undelivered probes as one count, each with one example hash. At the end the
+run logs every metric series except the histogram buckets and exits with an error if
 any check failed, if a node refused a statement (`rejected`, e.g. a full store), if the final check
 could not read every node, or if no probe was checked at all.

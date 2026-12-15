@@ -160,7 +160,8 @@ impl Metrics {
 			.sum()
 	}
 
-	/// Outcomes that fail the run: a failed probe check, and a statement a node refused to store.
+	/// Outcomes that fail the run: a failed probe check, and a submission that a node answered
+	/// with `rejected`.
 	pub fn violations(&self) -> u64 {
 		let checks = [("delivery", "violation"), ("final", "lost"), ("final", "undelivered")]
 			.iter()
@@ -171,5 +172,35 @@ impl Metrics {
 			.map(|class| self.submit.with_label_values(&[class, "rejected"]).get())
 			.sum::<u64>();
 		checks + rejected
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn violations_count_each_failing_outcome() {
+		let metrics = Metrics::new().unwrap();
+		metrics.check("delivery", "violation", 1);
+		metrics.check("final", "lost", 1);
+		metrics.check("final", "undelivered", 1);
+		metrics.submit("load", &Ok(json!({ "status": "rejected", "reason": "storeFull" })));
+		metrics.submit("probe", &Ok(json!({ "status": "rejected", "reason": "trackFull" })));
+		assert_eq!(metrics.violations(), 5);
+		assert_eq!(metrics.deliveries_checked(), 1);
+	}
+
+	#[test]
+	fn other_outcomes_are_no_violations() {
+		let metrics = Metrics::new().unwrap();
+		metrics.check("delivery", "ok", 1);
+		metrics.check("final", "ok", 1);
+		metrics.submit("load", &Ok(json!({ "status": "new" })));
+		metrics.submit("load", &Ok(json!({ "status": "known" })));
+		metrics.submit("load", &Err(anyhow::anyhow!("connection closed")));
+		assert_eq!(metrics.violations(), 0);
+		assert_eq!(metrics.deliveries_checked(), 1);
 	}
 }

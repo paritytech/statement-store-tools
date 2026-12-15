@@ -126,7 +126,7 @@ impl Node {
 				})?
 				.map_err(|e| anyhow!("store replay failed on {}: {e}", self.endpoint))?;
 			let StatementEvent::NewStatements { statements, remaining } = event;
-			// Statements arriving live carry no `remaining`; only the replay counts down to zero.
+			// Statements arriving live carry no `remaining`. Only the replay counts down to zero.
 			let Some(remaining) = remaining else { continue };
 			for statement in &statements {
 				visit(&statement.0);

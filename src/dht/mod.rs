@@ -63,7 +63,7 @@ pub struct Args {
 	pub load_accounts: u32,
 
 	/// Load steps as `statements_per_second:seconds`, run in order. The load stops after the last
-	/// one; the probes go on until the end of the run.
+	/// one. The probes go on until the end of the run.
 	#[arg(long, value_delimiter = ',', required = true)]
 	pub load_steps: Vec<Step>,
 
@@ -123,6 +123,11 @@ impl Args {
 		ensure!(
 			self.probe_topics > 0 && self.probe_interval_ms > 0,
 			"the probes need topics and an interval"
+		);
+		// With no slot in flight the load sends nothing, and the probes would still pass.
+		ensure!(
+			self.max_in_flight > 0 && self.replication_factor > 0 && self.probe_deadline_secs > 0,
+			"the in-flight bound, the replication factor and the probe deadline must be above zero"
 		);
 		let schedule = Schedule(self.load_steps.clone());
 		ensure!(
@@ -332,7 +337,7 @@ pub async fn run(args: Args) -> Result<()> {
 	let final_read = probes::final_check(&bench, &pool, &tracker).await;
 	let report = tracker.lock().await.report();
 	for watcher in watchers {
-		watcher.abort();
+		stop(watcher).await?;
 	}
 	metrics_task.abort();
 	warn!(
@@ -348,4 +353,62 @@ pub async fn run(args: Args) -> Result<()> {
 	ensure!(bench.metrics.deliveries_checked() > 0, "run {run_id} checked no probe delivery");
 	info!("Run {run_id} ended without violations");
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The README run: 80 nodes, K = 20 and the default accounts.
+	fn args(extra: &[&str]) -> Args {
+		let endpoints = (0..80).map(|n| format!("ws://node{n}:9944")).collect::<Vec<_>>().join(",");
+		let base = [
+			"statement-dht-bench",
+			"--rpc-endpoints",
+			&endpoints,
+			"--load-steps",
+			"2500:600,5000:600,10000:600,15000:1980,2500:300",
+		];
+		Args::parse_from(base.iter().chain(extra))
+	}
+
+	#[test]
+	fn readme_run_is_valid() {
+		args(&[]).validate().unwrap();
+	}
+
+	#[test]
+	fn run_without_a_non_replica_is_refused() {
+		assert!(args(&["--replication-factor", "80"]).validate().is_err());
+	}
+
+	#[test]
+	fn steps_longer_than_the_run_are_refused() {
+		assert!(args(&["--duration-secs", "4079"]).validate().is_err());
+		args(&["--duration-secs", "4080"]).validate().unwrap();
+	}
+
+	#[test]
+	fn statements_that_expire_within_the_run_are_refused() {
+		assert!(args(&["--load-expiry-secs", "6000"]).validate().is_err());
+		assert!(args(&["--probe-expiry-secs", "6060"]).validate().is_err());
+	}
+
+	#[test]
+	fn allowance_at_the_per_node_share_is_refused() {
+		// Each load account writes 4095 statements, and a node holds 20 of 80 of them.
+		assert!(args(&["--allowance-max-count", "1024"]).validate().is_err());
+		args(&["--allowance-max-count", "1025"]).validate().unwrap();
+		// A node holds all 50 probes of a probe account.
+		assert!(args(&["--load-accounts", "1000000", "--allowance-max-count", "50"])
+			.validate()
+			.is_err());
+	}
+
+	#[test]
+	fn zero_bounds_are_refused() {
+		for flag in ["--max-in-flight", "--replication-factor", "--probe-deadline-secs"] {
+			assert!(args(&[flag, "0"]).validate().is_err(), "{flag}");
+		}
+	}
 }

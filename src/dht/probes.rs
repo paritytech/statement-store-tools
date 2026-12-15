@@ -19,10 +19,13 @@
 //! Probes: statements on a fixed topic pool, written through non-replicas, that time delivery to
 //! the K XOR-closest nodes and check that they stay there.
 //!
-//! Each node subscribes once, before the load, to the pool topics it is a replica of: a topic
+//! The bench subscribes on each node, before the load, to the pool topics it is a replica of, and
+//! keeps the subscriptions for the whole run: a topic
 //! subscription changes its affinity filter, and every change makes its peers replay their stores.
 //!
-//! - Delivery: all K replicas within the deadline.
+//! Checks:
+//!
+//! - Delivery: a probe must reach all K replicas within the deadline.
 //! - Final: a probe gone from a replica that had stored it is lost, one a replica never stored is
 //!   undelivered.
 
@@ -173,7 +176,8 @@ fn quantile(sorted: &[f64], q: f64) -> String {
 
 pub struct Tracker {
 	schedule: Schedule,
-	/// Every probe a node accepted. A settled probe stays, as the final check reads where it
+	/// Every probe written, minus those that their entry node did not accept and no replica
+	/// reported. A settled probe stays, as the final check reads where it
 	/// arrived.
 	probes: HashMap<Hash, Probe>,
 	/// One per settled probe, in the order they settled.
@@ -207,6 +211,15 @@ impl Tracker {
 				first: probe.first,
 				all: Some(latency.as_secs_f64()),
 			});
+		}
+	}
+
+	/// Forget a probe that its entry node did not accept. A probe that a replica reported or that
+	/// settled stays: the network holds it whatever the reply said, and its outcome is counted.
+	fn forget(&mut self, hash: &Hash) {
+		let unseen = |probe: &Probe| !probe.settled && probe.arrived.is_empty();
+		if self.probes.get(hash).is_some_and(unseen) {
+			self.probes.remove(hash);
 		}
 	}
 
@@ -368,7 +381,7 @@ pub async fn submit(
 				Ok(reply) => reply.to_string(),
 				Err(e) => format!("{e:#}"),
 			};
-			tracker.lock().await.probes.remove(&hash);
+			tracker.lock().await.forget(&hash);
 			warn!(
 				"Probe {} not accepted by {}: {reply}",
 				HexDisplay::from(&hash),
@@ -403,7 +416,8 @@ pub async fn settle(
 }
 
 /// Read every watched node's probes through a second subscription to the same topics, which
-/// leaves its filter unchanged, and classify each settled probe per replica. Returns whether every
+/// leaves its filter unchanged while the watcher's subscription is open, and classify every
+/// tracked probe per replica. Returns whether every
 /// node could be read.
 pub async fn final_check(bench: &Bench, pool: &Pool, tracker: &Mutex<Tracker>) -> bool {
 	let reads = stream::iter(pool.watched())
@@ -526,6 +540,26 @@ mod tests {
 		let mut tracker = tracker();
 		tracker.arrived(&bench, 0, [7; 32], Instant::now());
 		assert!(tracker.probes.is_empty());
+		assert!(tracker.outcomes.is_empty());
+	}
+
+	#[test]
+	fn only_an_unseen_probe_is_forgotten() {
+		let bench = bench(2);
+		let mut tracker = tracker();
+		let submitted = Instant::now();
+		let (unseen, reported, settled) = ([1; 32], [2; 32], [3; 32]);
+		tracker.probes.insert(unseen, probe(submitted));
+		tracker.probes.insert(reported, probe(submitted));
+		tracker.probes.insert(settled, Probe { settled: true, ..probe(submitted) });
+		tracker.arrived(&bench, 0, reported, submitted + Duration::from_secs(1));
+
+		for hash in [unseen, reported, settled] {
+			tracker.forget(&hash);
+		}
+		assert!(!tracker.probes.contains_key(&unseen));
+		assert!(tracker.probes.contains_key(&reported));
+		assert!(tracker.probes.contains_key(&settled));
 	}
 
 	#[test]
