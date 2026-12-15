@@ -20,12 +20,15 @@
 //! statement on a fresh topic and without a channel. The rate follows the configured steps and
 //! drops to zero after the last one.
 
-use super::{build_statement, topic, Bench};
+use super::{build_statement, node::status, topic, Bench};
 use anyhow::{anyhow, Context};
 use std::{
 	ops::Range,
 	str::FromStr,
-	sync::Arc,
+	sync::{
+		atomic::{AtomicU64, Ordering},
+		Arc,
+	},
 	time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -104,6 +107,30 @@ pub struct Load {
 	pub size: usize,
 	pub validity: Duration,
 	pub max_in_flight: usize,
+	/// Per step, the statements that a node answered with `new`.
+	pub accepted: Arc<Vec<AtomicU64>>,
+}
+
+/// The load that the nodes accepted against the plan, one line per step. A step label names the
+/// configured rate, and this line tells what rate the nodes took.
+pub fn report(schedule: &Schedule, accepted: &[AtomicU64]) -> String {
+	schedule
+		.0
+		.iter()
+		.zip(accepted)
+		.enumerate()
+		.map(|(idx, (step, accepted))| {
+			let (accepted, planned) =
+				(accepted.load(Ordering::Relaxed), step.rate as u64 * step.secs);
+			format!(
+				"  {}: {accepted} accepted of {planned} planned ({:.1}%), {:.0}/s",
+				schedule.label(Some(idx)),
+				accepted as f64 * 100.0 / planned.max(1) as f64,
+				accepted as f64 / step.secs.max(1) as f64,
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
 }
 
 pub async fn run(bench: Arc<Bench>, load: Load, started: Instant) {
@@ -129,6 +156,7 @@ pub async fn run(bench: Arc<Bench>, load: Load, started: Instant) {
 			let bench = bench.clone();
 			let account = load.accounts.start + (n % load.accounts.len() as u64) as usize;
 			let (size, validity) = (load.size, load.validity);
+			let (step, accepted) = (load.schedule.step_at(elapsed), load.accepted.clone());
 			tokio::spawn(async move {
 				let topic = topic(bench.run_id, "load", n);
 				let statement =
@@ -136,6 +164,11 @@ pub async fn run(bench: Arc<Bench>, load: Load, started: Instant) {
 				let node = &bench.nodes[(n % bench.nodes.len() as u64) as usize];
 				let result = node.submit(&statement).await;
 				bench.metrics.submit("load", &result);
+				if let (Some(step), Ok(reply)) = (step, &result) {
+					if status(reply) == "new" {
+						accepted[step].fetch_add(1, Ordering::Relaxed);
+					}
+				}
 				drop(permit);
 			});
 		}
@@ -153,6 +186,17 @@ fn resume_from(sent: u64, due: u64, max_backlog: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn report_shows_the_rate_that_the_nodes_took() {
+		let schedule = Schedule(vec![Step { rate: 100, secs: 10 }, Step { rate: 200, secs: 10 }]);
+		let accepted = [AtomicU64::new(1000), AtomicU64::new(500)];
+		assert_eq!(
+			report(&schedule, &accepted),
+			"  1:100/s: 1000 accepted of 1000 planned (100.0%), 100/s\n  2:200/s: 500 accepted \
+			 of 2000 planned (25.0%), 50/s"
+		);
+	}
 
 	fn schedule() -> Schedule {
 		Schedule(vec![Step { rate: 100, secs: 10 }, Step { rate: 20, secs: 5 }])

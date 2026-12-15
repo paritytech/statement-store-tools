@@ -25,9 +25,12 @@
 //!
 //! Checks:
 //!
-//! - Delivery: a probe must reach all K replicas within the deadline.
-//! - Final: a probe gone from a replica that had stored it is lost, one a replica never stored is
-//!   undelivered.
+//! - Delivery: a probe must reach all K replicas within the deadline. A replica that was offline
+//!   since the probe was written is excused.
+//! - Restart: a node that comes back must still hold every probe it had stored.
+//! - Final: a probe gone from a replica that had stored it is lost, one that an online replica
+//!   never stored is undelivered. A probe that a replica stores although its subscription never
+//!   reported it points at a silent subscription.
 
 use super::{
 	build_statement,
@@ -174,6 +177,32 @@ fn quantile(sorted: &[f64], q: f64) -> String {
 	}
 }
 
+/// What the final read of one node says about the probes it is a replica of.
+#[derive(Default)]
+struct Verdict<'a> {
+	/// Probes in its store.
+	ok: u64,
+	/// Probes in its store that its subscriptions never reported. A node whose subscription went
+	/// silent shows up here, and the delivery violations that name it say nothing about delivery.
+	unreported: Vec<&'a Hash>,
+	/// Probes that it had stored and holds no more.
+	lost: Vec<&'a Hash>,
+	/// Probes that it missed while offline and has not stored since.
+	owed: u64,
+	/// Probes that it never stored although it was online at their deadline.
+	undelivered: Vec<&'a Hash>,
+}
+
+/// A replica's catch-up since its last return.
+struct CatchUp {
+	back: Instant,
+	outage: Duration,
+	/// Probes owed since the return.
+	owed: usize,
+	/// When the last owed probe arrived.
+	last: Option<Instant>,
+}
+
 pub struct Tracker {
 	schedule: Schedule,
 	/// Every probe written, minus those that their entry node did not accept and no replica
@@ -184,16 +213,39 @@ pub struct Tracker {
 	outcomes: Vec<Outcome>,
 	/// How many outcomes the progress log has covered.
 	logged: usize,
+	/// Per node, the probes it missed while offline and has not stored since.
+	owed: Vec<HashSet<Hash>>,
+	/// Per node, since when it is offline, and when it last came back.
+	offline_since: Vec<Option<Instant>>,
+	back_at: Vec<Option<Instant>>,
+	catch_up: Vec<Option<CatchUp>>,
 }
 
 impl Tracker {
-	pub fn new(schedule: Schedule) -> Self {
-		Self { schedule, probes: HashMap::new(), outcomes: Vec::new(), logged: 0 }
+	pub fn new(nodes: usize, schedule: Schedule) -> Self {
+		Self {
+			schedule,
+			probes: HashMap::new(),
+			outcomes: Vec::new(),
+			logged: 0,
+			owed: vec![HashSet::new(); nodes],
+			offline_since: vec![None; nodes],
+			back_at: vec![None; nodes],
+			catch_up: (0..nodes).map(|_| None).collect(),
+		}
 	}
 
 	fn arrived(&mut self, bench: &Bench, node: usize, hash: Hash, now: Instant) {
 		let Some(probe) = self.probes.get_mut(&hash) else { return };
-		if !probe.arrived.insert(node) || probe.settled {
+		if !probe.arrived.insert(node) {
+			return;
+		}
+		if self.owed[node].remove(&hash) {
+			if let Some(catch_up) = &mut self.catch_up[node] {
+				catch_up.last = Some(now);
+			}
+		}
+		if probe.settled {
 			return;
 		}
 		let latency = now.saturating_duration_since(probe.submitted);
@@ -230,24 +282,133 @@ impl Tracker {
 				continue;
 			}
 			probe.settled = true;
-			bench.metrics.check("delivery", "violation", 1);
 			self.outcomes.push(Outcome { step: probe.step, first: probe.first, all: None });
-			let missed: Vec<usize> = pool.replicas[probe.topic]
+			// The replicas that the probe has not reached: those offline at some point since it
+			// was written, and the others.
+			let (excused, missed): (Vec<usize>, Vec<usize>) = pool.replicas[probe.topic]
 				.iter()
-				.copied()
 				.filter(|node| !probe.arrived.contains(node))
-				.collect();
-			warn!(
-				"Probe {} on topic {} reached {}/{} replicas within {deadline:?}, written via {}: \
-				 missing on {:?}",
-				HexDisplay::from(hash),
-				HexDisplay::from(&pool.topics[probe.topic]),
-				probe.arrived.len(),
-				bench.replication_factor,
-				bench.nodes[probe.entry].endpoint,
-				endpoints(bench, &missed),
-			);
+				.partition(|&&node| {
+					self.offline_since[node].is_some() ||
+						self.back_at[node].is_some_and(|back| back > probe.submitted)
+				});
+			let result = if missed.is_empty() { "excused" } else { "violation" };
+			bench.metrics.check("delivery", result, 1);
+			for &node in &excused {
+				// An offline replica's debt is counted when it comes back.
+				if self.owed[node].insert(*hash) && self.offline_since[node].is_none() {
+					if let Some(catch_up) = &mut self.catch_up[node] {
+						catch_up.owed += 1;
+					}
+				}
+			}
+			if !missed.is_empty() {
+				warn!(
+					"Probe {} on topic {} reached {}/{} replicas within {deadline:?}, written via {}: \
+					 missing on {:?}, excused offline {:?}",
+					HexDisplay::from(hash),
+					HexDisplay::from(&pool.topics[probe.topic]),
+					probe.arrived.len(),
+					bench.replication_factor,
+					bench.nodes[probe.entry].endpoint,
+					endpoints(bench, &missed),
+					endpoints(bench, &excused),
+				);
+			}
 		}
+	}
+
+	/// `node` is offline from now on, until its subscriptions are open again.
+	fn went_offline(&mut self, node: usize) {
+		self.offline_since[node].get_or_insert_with(Instant::now);
+	}
+
+	/// `node` is back. `held`, its store now, must include every probe it had stored.
+	fn back_online(&mut self, bench: &Bench, node: usize, now: Instant, held: &HashSet<Hash>) {
+		let outage = self.offline_since[node]
+			.take()
+			.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+		self.back_at[node] = Some(now);
+		self.catch_up[node] =
+			Some(CatchUp { back: now, outage, owed: self.owed[node].len(), last: None });
+		let stored: Vec<&Hash> = self
+			.probes
+			.iter()
+			.filter(|(_, probe)| probe.arrived.contains(&node))
+			.map(|(hash, _)| hash)
+			.collect();
+		let lost: Vec<&Hash> =
+			stored.iter().copied().filter(|hash| !held.contains(*hash)).collect();
+		bench.metrics.check("restart", "ok", (stored.len() - lost.len()) as u64);
+		bench.metrics.check("restart", "violation", lost.len() as u64);
+		let endpoint = &bench.nodes[node].endpoint;
+		match lost.first() {
+			None => info!(
+				"{endpoint} is back after {outage:.1?} with all {} probes it had stored",
+				stored.len()
+			),
+			Some(first) => warn!(
+				"{endpoint} is back after {outage:.1?} without {} of the {} probes it had stored, \
+				 e.g. {}",
+				lost.len(),
+				stored.len(),
+				HexDisplay::from(*first),
+			),
+		}
+	}
+
+	/// How each replica that came back caught up on the probes it missed while offline.
+	pub fn catch_up_report(&self, bench: &Bench, now: Instant) -> String {
+		self.catch_up
+			.iter()
+			.enumerate()
+			.filter_map(|(node, catch_up)| {
+				let CatchUp { back, outage, owed, last } = catch_up.as_ref()?;
+				let endpoint = &bench.nodes[node].endpoint;
+				let left = self.owed[node].len();
+				Some(match (left, last) {
+					(0, Some(last)) => format!(
+						"  {endpoint}: back after {outage:.1?} offline, caught up on {owed} probes \
+						 {:.1?} after its return",
+						last.saturating_duration_since(*back)
+					),
+					(0, None) => {
+						format!("  {endpoint}: back after {outage:.1?} offline, owed no probes")
+					},
+					(left, _) => format!(
+						"  {endpoint}: back after {outage:.1?} offline, {left} of {owed} probes still \
+						 missing {:.1?} after its return",
+						now.saturating_duration_since(*back)
+					),
+				})
+			})
+			.collect::<Vec<_>>()
+			.join("\n")
+	}
+
+	/// Compare `held`, the store of `node` at the end, with what the run saw of the probes that
+	/// `node` is a replica of.
+	fn verdict(&self, pool: &Pool, node: usize, held: &HashSet<Hash>) -> Verdict<'_> {
+		let mut verdict = Verdict::default();
+		for (hash, probe) in &self.probes {
+			if !pool.replicas[probe.topic].contains(&node) {
+				continue;
+			}
+			let reported = probe.arrived.contains(&node);
+			if held.contains(hash) {
+				verdict.ok += 1;
+				if !reported {
+					verdict.unreported.push(hash);
+				}
+			} else if reported {
+				verdict.lost.push(hash);
+			} else if self.owed[node].contains(hash) {
+				verdict.owed += 1;
+			} else {
+				verdict.undelivered.push(hash);
+			}
+		}
+		verdict
 	}
 
 	/// Delivery of the probes settled since the last call, by load step.
@@ -276,8 +437,10 @@ pub async fn watch(
 	node: usize,
 	mut subscriptions: Vec<Subscription<StatementEvent>>,
 ) {
+	let mut resubscribed = false;
 	loop {
-		follow(&bench, &tracker, node, subscriptions).await;
+		follow(&bench, &tracker, node, subscriptions, resubscribed).await;
+		tracker.lock().await.went_offline(node);
 		warn!(
 			"{} dropped its probe subscriptions; subscribing again changes its affinity filter",
 			bench.nodes[node].endpoint
@@ -289,6 +452,7 @@ pub async fn watch(
 			}
 		};
 		bench.metrics.resubscribed();
+		resubscribed = true;
 	}
 }
 
@@ -305,23 +469,39 @@ pub async fn subscribe(
 	Ok(subscriptions)
 }
 
-/// Report the probes `subscriptions` deliver until one ends.
+/// Report the probes `subscriptions` deliver until one ends. After a resubscription, the replay
+/// and the probes arriving with it are checked against what the node had stored.
 async fn follow(
 	bench: &Bench,
 	tracker: &Mutex<Tracker>,
 	node: usize,
 	subscriptions: Vec<Subscription<StatementEvent>>,
+	resubscribed: bool,
 ) {
+	let mut replaying = subscriptions.len();
+	let mut held = resubscribed.then(HashSet::new);
 	let mut events =
 		stream::select_all(subscriptions.into_iter().map(|subscription| {
 			subscription.map(Some).chain(stream::once(async { None })).boxed()
 		}));
-	while let Some(Some(Ok(StatementEvent::NewStatements { statements, .. }))) = events.next().await
+	while let Some(Some(Ok(StatementEvent::NewStatements { statements, remaining }))) =
+		events.next().await
 	{
 		let now = Instant::now();
 		let mut tracker = tracker.lock().await;
 		for statement in &statements {
-			tracker.arrived(bench, node, blake2_256(&statement.0), now);
+			let hash = blake2_256(&statement.0);
+			tracker.arrived(bench, node, hash, now);
+			if let (true, Some(held)) = (replaying > 0, &mut held) {
+				held.insert(hash);
+			}
+		}
+		// Only the replay carries `remaining`, counting down to zero in each subscription.
+		if remaining == Some(0) && replaying > 0 {
+			replaying -= 1;
+			if let (0, Some(held)) = (replaying, &held) {
+				tracker.back_online(bench, node, now, held);
+			}
 		}
 	}
 }
@@ -436,7 +616,7 @@ pub async fn final_check(bench: &Bench, pool: &Pool, tracker: &Mutex<Tracker>) -
 		.collect::<Vec<_>>()
 		.await;
 	let tracker = tracker.lock().await;
-	let (mut complete, mut ok, mut undelivered) = (true, 0, HashSet::new());
+	let (mut complete, mut ok, mut owed, mut undelivered) = (true, 0, 0, HashSet::new());
 	for read in reads {
 		let (node, held) = match read {
 			Ok(read) => read,
@@ -446,34 +626,36 @@ pub async fn final_check(bench: &Bench, pool: &Pool, tracker: &Mutex<Tracker>) -
 				continue;
 			},
 		};
-		let mut lost = Vec::new();
-		for (hash, probe) in &tracker.probes {
-			if !pool.replicas[probe.topic].contains(&node) {
-				continue;
-			}
-			if held.contains(hash) {
-				ok += 1;
-			} else if probe.arrived.contains(&node) {
-				lost.push(hash);
-			} else {
-				undelivered.insert(*hash);
-			}
-		}
-		bench.metrics.check("final", "lost", lost.len() as u64);
-		if let Some(first) = lost.first() {
+		let verdict = tracker.verdict(pool, node, &held);
+		let endpoint = &bench.nodes[node].endpoint;
+		ok += verdict.ok;
+		owed += verdict.owed;
+		undelivered.extend(verdict.undelivered.into_iter().copied());
+		bench.metrics.check("final", "lost", verdict.lost.len() as u64);
+		if let Some(first) = verdict.lost.first() {
 			warn!(
-				"{} lost {} of the probes it had stored, e.g. {}",
-				bench.nodes[node].endpoint,
-				lost.len(),
+				"{endpoint} lost {} of the probes it had stored, e.g. {}",
+				verdict.lost.len(),
+				HexDisplay::from(*first)
+			);
+		}
+		bench.metrics.check("final", "unreported", verdict.unreported.len() as u64);
+		if let Some(first) = verdict.unreported.first() {
+			warn!(
+				"{endpoint} stores {} probes that its subscription never reported, e.g. {}: \
+				 delivery violations that name this node may be a fault of the subscription, not \
+				 of the delivery",
+				verdict.unreported.len(),
 				HexDisplay::from(*first)
 			);
 		}
 	}
 	bench.metrics.check("final", "ok", ok);
+	bench.metrics.check("final", "catching_up", owed);
 	bench.metrics.check("final", "undelivered", undelivered.len() as u64);
 	if let Some(first) = undelivered.iter().next() {
 		warn!(
-			"{} probes never reached one of their replicas, e.g. {}",
+			"{} probes never reached a replica that was online at their deadline, e.g. {}",
 			undelivered.len(),
 			HexDisplay::from(first)
 		);
@@ -498,7 +680,7 @@ mod tests {
 	}
 
 	fn tracker() -> Tracker {
-		Tracker::new(Schedule(vec![Step { rate: 1, secs: 60 }]))
+		Tracker::new(4, Schedule(vec![Step { rate: 1, secs: 60 }]))
 	}
 
 	fn probe(submitted: Instant) -> Probe {
@@ -572,6 +754,80 @@ mod tests {
 		assert!(tracker.probes[&hash].arrived.contains(&1));
 		assert!(tracker.outcomes.is_empty());
 		assert_eq!(bench.metrics.deliveries_checked(), 0);
+	}
+
+	/// One topic with nodes 0 and 1 as its replicas.
+	fn pool() -> Pool {
+		Pool {
+			topics: vec![[0; 32]],
+			replicas: vec![vec![0, 1]],
+			entries: vec![vec![2, 3]],
+			filters: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn probe_missing_only_on_an_offline_replica_is_excused() {
+		let (bench, pool) = (bench(2), pool());
+		let mut tracker = tracker();
+		let (hash, submitted) = ([1; 32], Instant::now());
+		tracker.probes.insert(hash, probe(submitted));
+		tracker.arrived(&bench, 0, hash, submitted + Duration::from_secs(1));
+		tracker.went_offline(1);
+
+		let deadline = Duration::from_secs(60);
+		tracker.settle(&bench, &pool, submitted + deadline, deadline);
+		assert!(tracker.probes[&hash].settled);
+		assert!(tracker.owed[1].contains(&hash));
+		assert_eq!(bench.metrics.deliveries_checked(), 1);
+		assert_eq!(bench.metrics.violations(), 0);
+		let [outcome] = &tracker.outcomes[..] else { panic!("one probe settled") };
+		assert_eq!(outcome.all, None);
+	}
+
+	#[test]
+	fn replica_that_returned_after_the_write_is_excused_and_pays_its_debt() {
+		let (bench, pool) = (bench(2), pool());
+		let mut tracker = tracker();
+		let (hash, submitted) = ([1; 32], Instant::now());
+		tracker.probes.insert(hash, probe(submitted));
+		tracker.arrived(&bench, 0, hash, submitted + Duration::from_secs(1));
+		tracker.back_at[1] = Some(submitted + Duration::from_secs(30));
+
+		let deadline = Duration::from_secs(60);
+		tracker.settle(&bench, &pool, submitted + deadline, deadline);
+		assert_eq!(bench.metrics.violations(), 0);
+		assert!(tracker.owed[1].contains(&hash));
+
+		tracker.arrived(&bench, 1, hash, submitted + Duration::from_secs(70));
+		assert!(tracker.owed[1].is_empty());
+		assert_eq!(tracker.outcomes.len(), 1);
+	}
+
+	#[test]
+	fn final_verdict_tells_a_silent_subscription_from_a_missing_statement() {
+		let (bench, pool) = (bench(2), pool());
+		let mut tracker = tracker();
+		let submitted = Instant::now();
+		let (ok, unreported, lost, owed, undelivered) =
+			([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
+		for hash in [ok, unreported, lost, owed, undelivered] {
+			tracker.probes.insert(hash, Probe { settled: true, ..probe(submitted) });
+		}
+		for hash in [ok, lost] {
+			tracker.arrived(&bench, 1, hash, submitted);
+		}
+		tracker.owed[1].insert(owed);
+
+		let held = HashSet::from([ok, unreported]);
+		let verdict = tracker.verdict(&pool, 1, &held);
+		assert_eq!(verdict.ok, 2);
+		assert_eq!(verdict.unreported, [&unreported]);
+		assert_eq!(verdict.lost, [&lost]);
+		assert_eq!(verdict.owed, 1);
+		assert_eq!(verdict.undelivered, [&undelivered]);
+		// Node 2 is no replica of the topic.
+		assert_eq!(tracker.verdict(&pool, 2, &held).ok, 0);
 	}
 
 	#[test]

@@ -484,14 +484,23 @@ and the bench's exit costs every node one.
 
 Checks:
 
-- **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`.
+- **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`. A replica that
+  was offline at some point since the probe was written is excused, and the probe counts as
+  `excused` when only such replicas miss it.
+- **Restart.** A node is offline from the moment its subscriptions drop until they are open again
+  and have replayed its store. The replay must hold every probe that the node had stored.
 - **Final.** At the end every node is read through a second subscription to the same topics, which
-  leaves its filter unchanged while the first one is open. A probe gone from a replica that had stored it is `lost`, and one a
-  replica never stored is `undelivered`. Both fail the run.
+  leaves its filter unchanged while the first one is open. A probe gone from a replica that had
+  stored it is `lost`, and one that a replica never stored although it was online is `undelivered`.
+  Both fail the run. A probe that a restarted replica still misses is `catching_up` and fails
+  nothing. A probe that a replica stores although its subscription never reported it is
+  `unreported`: the subscription of that node went silent, so the delivery violations that name
+  the node say nothing about delivery.
 
-A node that restarts mid-run gets no special treatment: the probes that it misses while away count
-as delivery violations, and the final check tells whether it stored them later and kept the ones
-that it had.
+Restarting nodes during a run is a supported scenario. The end report says for each restarted node
+how long it was away and how long after its return it had the probes that it missed. A probe that
+waited for an offline replica and still reached it within the deadline counts as in time with its
+full latency, so an outage raises the percentiles of its load step.
 
 The probes measure the best case. A replica subscribed to a topic advertises it, so its peers send
 it the probes of that topic even where the DHT routing alone would miss it. The load statements,
@@ -535,13 +544,20 @@ the end it logs the same lines for the whole run, in this shape:
   <step>:<rate>/s: <n> probes, <n> on all replicas in time; all replicas p50 <s> p90 <s> p99 <s> max <s>; first replica p50 <s> p99 <s>
 ```
 
+A step label names the configured rate. The end report also says what the nodes took in each step,
+so read the delivery lines against it:
+
+```text
+  <step>:<rate>/s: <n> accepted of <n> planned (<share>%), <rate>/s
+```
+
 Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
 
 | Metric | Meaning |
 | --- | --- |
 | `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply |
 | `statement_dht_load_skipped_total` | Load the bench skipped after falling more than a second behind |
-| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `violation`) per probe; `final` (`ok`, `lost`) per probe and replica, `undelivered` per probe |
+| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `violation`) per probe; `restart` (`ok`, `violation`) per probe that a returned node had stored; `final` (`ok`, `lost`, `catching_up`, `unreported`) per probe and replica, `undelivered` per probe |
 | `statement_dht_resubscriptions_total` | Probe subscriptions opened again after a node dropped them |
 | `statement_dht_probe_first_replica_seconds{step}` | Probe submission to its storage on the first replica |
 | `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
@@ -550,5 +566,7 @@ The run refuses to start if two endpoints lead to the same node. A delivery viol
 with the probe hash, its topic and the nodes involved. The final check logs the lost probes as a
 count per node and the undelivered probes as one count, each with one example hash. At the end the
 run logs every metric series except the histogram buckets and exits with an error if
-any check failed, if a node refused a statement (`rejected`, e.g. a full store), if the final check
-could not read every node, or if no probe was checked at all.
+any check failed, if a node answered a statement with anything but `new` or `known` (e.g.
+`rejected` by a full store), if the final check could not read every node, or if no probe was
+checked at all. A submission that fails as an RPC error fails nothing, as a write to a node that
+restarts ends this way.

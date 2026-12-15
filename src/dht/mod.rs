@@ -34,7 +34,7 @@ use sp_statement_store::Statement;
 use std::{
 	collections::HashSet,
 	net::SocketAddr,
-	sync::Arc,
+	sync::{atomic::AtomicU64, Arc},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -256,7 +256,7 @@ pub async fn run(args: Args) -> Result<()> {
 	// Subscribe while the stores are empty: each subscription makes the node's peers replay their
 	// stores to it.
 	let pool = Arc::new(probes::Pool::new(&bench, args.probe_topics));
-	let tracker = Arc::new(Mutex::new(probes::Tracker::new(schedule.clone())));
+	let tracker = Arc::new(Mutex::new(probes::Tracker::new(bench.nodes.len(), schedule.clone())));
 	let subscriptions = futures::future::try_join_all(
 		pool.watched().map(|node| probes::subscribe(&bench, &pool, node)),
 	)
@@ -294,6 +294,8 @@ pub async fn run(args: Args) -> Result<()> {
 
 	let started = Instant::now();
 	let deadline = Duration::from_secs(args.probe_deadline_secs);
+	let accepted: Arc<Vec<AtomicU64>> =
+		Arc::new(schedule.0.iter().map(|_| AtomicU64::new(0)).collect());
 	let writers = [
 		tokio::spawn(load::run(
 			bench.clone(),
@@ -303,6 +305,7 @@ pub async fn run(args: Args) -> Result<()> {
 				size: args.payload_size,
 				validity: Duration::from_secs(args.load_expiry_secs),
 				max_in_flight: args.max_in_flight,
+				accepted: accepted.clone(),
 			},
 			started,
 		)),
@@ -316,7 +319,7 @@ pub async fn run(args: Args) -> Result<()> {
 				size: args.payload_size,
 				validity: Duration::from_secs(args.probe_expiry_secs),
 			},
-			schedule,
+			schedule.clone(),
 			started,
 		)),
 	];
@@ -335,7 +338,10 @@ pub async fn run(args: Args) -> Result<()> {
 	stop(settle).await?;
 	tracker.lock().await.settle(&bench, &pool, Instant::now(), deadline);
 	let final_read = probes::final_check(&bench, &pool, &tracker).await;
-	let report = tracker.lock().await.report();
+	let (report, catch_up) = {
+		let tracker = tracker.lock().await;
+		(tracker.report(), tracker.catch_up_report(&bench, Instant::now()))
+	};
 	for watcher in watchers {
 		stop(watcher).await?;
 	}
@@ -345,7 +351,11 @@ pub async fn run(args: Args) -> Result<()> {
 		 replay their stores to it"
 	);
 
+	info!("Run {run_id} load by step:\n{}", load::report(&schedule, &accepted));
 	info!("Run {run_id} probe delivery by load step:\n{report}");
+	if !catch_up.is_empty() {
+		info!("Run {run_id} restarted replicas:\n{catch_up}");
+	}
 	info!("Run {run_id} totals:\n{}", bench.metrics.summary()?);
 	let violations = bench.metrics.violations();
 	ensure!(violations == 0, "run {run_id} ended with {violations} violations");

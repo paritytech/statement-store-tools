@@ -21,7 +21,11 @@
 use super::node::status;
 use anyhow::Result;
 use serde_json::Value;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+	net::SocketAddr,
+	sync::atomic::{AtomicU64, Ordering},
+	time::Duration,
+};
 use substrate_prometheus_endpoint::{
 	prometheus::{Encoder, TextEncoder},
 	register, Counter, CounterVec, HistogramOpts, HistogramVec, Opts, Registry, U64,
@@ -38,6 +42,9 @@ pub struct Metrics {
 	resubscriptions: Counter<U64>,
 	first_replica_seconds: HistogramVec,
 	all_replicas_seconds: HistogramVec,
+	/// Submissions that a node answered with anything but `new` or `known`, whatever the status
+	/// is called.
+	refused: AtomicU64,
 }
 
 fn counter_vec(
@@ -79,7 +86,7 @@ impl Metrics {
 			checks: counter_vec(
 				&registry,
 				"statement_dht_checks_total",
-				"Probe checks (delivery, final), by check and result.",
+				"Probe checks (delivery, restart, final), by check and result.",
 				&["check", "result"],
 			)?,
 			resubscriptions: register(
@@ -99,6 +106,7 @@ impl Metrics {
 				"statement_dht_probe_all_replicas_seconds",
 				"Time from a probe's submission to its storage on all K replicas, by load step.",
 			)?,
+			refused: AtomicU64::new(0),
 			registry,
 		})
 	}
@@ -115,6 +123,10 @@ impl Metrics {
 			Err(_) => "rpc_error",
 		};
 		self.submit.with_label_values(&[class, result]).inc();
+		// An RPC error is no refusal: writes to a node that restarts fail this way.
+		if !matches!(result, "new" | "known" | "rpc_error") {
+			self.refused.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	pub fn load_skipped(&self, count: u64) {
@@ -154,24 +166,24 @@ impl Metrics {
 
 	/// Probes checked for delivery, whatever the result.
 	pub fn deliveries_checked(&self) -> u64 {
-		["ok", "violation"]
+		["ok", "excused", "violation"]
 			.iter()
 			.map(|result| self.checks.with_label_values(&["delivery", result]).get())
 			.sum()
 	}
 
-	/// Outcomes that fail the run: a failed probe check, and a submission that a node answered
-	/// with `rejected`.
+	/// Outcomes that fail the run: a failed probe check, and a submission that a node refused.
 	pub fn violations(&self) -> u64 {
-		let checks = [("delivery", "violation"), ("final", "lost"), ("final", "undelivered")]
-			.iter()
-			.map(|(check, result)| self.checks.with_label_values(&[check, result]).get())
-			.sum::<u64>();
-		let rejected = ["load", "probe"]
-			.iter()
-			.map(|class| self.submit.with_label_values(&[class, "rejected"]).get())
-			.sum::<u64>();
-		checks + rejected
+		let checks = [
+			("delivery", "violation"),
+			("restart", "violation"),
+			("final", "lost"),
+			("final", "undelivered"),
+		]
+		.iter()
+		.map(|(check, result)| self.checks.with_label_values(&[check, result]).get())
+		.sum::<u64>();
+		checks + self.refused.load(Ordering::Relaxed)
 	}
 }
 
@@ -189,6 +201,10 @@ mod tests {
 		metrics.submit("load", &Ok(json!({ "status": "rejected", "reason": "storeFull" })));
 		metrics.submit("probe", &Ok(json!({ "status": "rejected", "reason": "trackFull" })));
 		assert_eq!(metrics.violations(), 5);
+		metrics.check("restart", "violation", 2);
+		metrics.submit("load", &Ok(json!({ "status": "invalid", "reason": "badProof" })));
+		metrics.submit("load", &Ok(json!("a reply without a status")));
+		assert_eq!(metrics.violations(), 9);
 		assert_eq!(metrics.deliveries_checked(), 1);
 	}
 
@@ -196,11 +212,15 @@ mod tests {
 	fn other_outcomes_are_no_violations() {
 		let metrics = Metrics::new().unwrap();
 		metrics.check("delivery", "ok", 1);
+		metrics.check("delivery", "excused", 1);
+		metrics.check("restart", "ok", 1);
 		metrics.check("final", "ok", 1);
+		metrics.check("final", "catching_up", 1);
+		metrics.check("final", "unreported", 1);
 		metrics.submit("load", &Ok(json!({ "status": "new" })));
 		metrics.submit("load", &Ok(json!({ "status": "known" })));
 		metrics.submit("load", &Err(anyhow::anyhow!("connection closed")));
 		assert_eq!(metrics.violations(), 0);
-		assert_eq!(metrics.deliveries_checked(), 1);
+		assert_eq!(metrics.deliveries_checked(), 2);
 	}
 }
