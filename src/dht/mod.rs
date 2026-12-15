@@ -274,6 +274,12 @@ pub async fn run(args: Args) -> Result<()> {
 			))
 		})
 		.collect();
+	// A port that is taken fails at once, long before the subscriptions are open.
+	ensure!(
+		!metrics_task.is_finished(),
+		"the metrics server on {} did not start, see the warning above",
+		args.metrics_addr
+	);
 	info!(
 		"Run {run_id}: {} nodes, K={}, probes subscribed on {} nodes; load steps {} of {} B from \
 		 {} accounts, then probes alone until {}s",
@@ -327,10 +333,13 @@ pub async fn run(args: Args) -> Result<()> {
 	let settle =
 		tokio::spawn(probes::settle(bench.clone(), pool.clone(), tracker.clone(), deadline));
 
-	tokio::select! {
-		_ = tokio::time::sleep(Duration::from_secs(args.duration_secs)) => {},
-		_ = tokio::signal::ctrl_c() => info!("Interrupted"),
-	}
+	let interrupted = tokio::select! {
+		_ = tokio::time::sleep(Duration::from_secs(args.duration_secs)) => false,
+		_ = tokio::signal::ctrl_c() => {
+			info!("Interrupted");
+			true
+		},
+	};
 	for writer in writers {
 		stop(writer).await?;
 	}
@@ -361,7 +370,11 @@ pub async fn run(args: Args) -> Result<()> {
 	ensure!(violations == 0, "run {run_id} ended with {violations} violations");
 	ensure!(final_read, "run {run_id}: the final check could not read every watched node");
 	ensure!(bench.metrics.deliveries_checked() > 0, "run {run_id} checked no probe delivery");
-	info!("Run {run_id} ended without violations");
+	if interrupted {
+		info!("Run {run_id} was interrupted before its end, without violations so far");
+	} else {
+		info!("Run {run_id} ended without violations");
+	}
 	Ok(())
 }
 

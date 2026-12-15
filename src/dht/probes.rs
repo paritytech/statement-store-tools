@@ -445,10 +445,21 @@ pub async fn watch(
 			"{} dropped its probe subscriptions; subscribing again changes its affinity filter",
 			bench.nodes[node].endpoint
 		);
+		let mut logged = false;
 		subscriptions = loop {
 			tokio::time::sleep(RESUBSCRIBE_BACKOFF).await;
-			if let Ok(subscriptions) = subscribe(&bench, &pool, node).await {
-				break subscriptions;
+			match subscribe(&bench, &pool, node).await {
+				Ok(subscriptions) => break subscriptions,
+				// One line per outage: a node that restarts refuses every attempt until it is up.
+				Err(e) if !logged => {
+					logged = true;
+					warn!(
+						"{} refuses the probe subscriptions, trying every {RESUBSCRIBE_BACKOFF:?}: \
+						 {e:#}",
+						bench.nodes[node].endpoint
+					);
+				},
+				Err(_) => {},
 			}
 		};
 		bench.metrics.resubscribed();
