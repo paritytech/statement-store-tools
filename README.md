@@ -4,10 +4,11 @@ CLI tools for benchmarking statement store latency at scale. The ring-topology b
 (`statement-latency-bench`) measures aggregate cohort latency; the per-node binary
 (`statement-ops-bench`) measures individual RPC operations on specific nodes.
 
-This crate produces three binaries:
+This crate produces four binaries:
 - **`setup-allowances`** — one-shot provisioning of on-chain statement allowances via Sudo
 - **`statement-latency-bench`** — cohort/ring-topology latency benchmark
 - **`statement-ops-bench`** — per-node operation benchmark (submit / propagation / subscribe / loop / query) plus account-quota admin (show-quota / set-quota)
+- **`statement-dht-bench`** — stepped load on a v2 DHT network with a delivery and placement check
 
 ## Building
 
@@ -462,3 +463,120 @@ statement-ops-bench admin set-quota \
 
 After step 4, `show-quota` again reports the original `max_count` / `max_size` and
 the account can submit statements again.
+
+## DHT Benchmark (`statement-dht-bench`)
+
+Loads a v2 DHT statement network step by step and times how long a statement takes to reach its K
+XOR-closest nodes, and checks at the end that every replica still holds it. Nothing expires during
+a run, so every node's store grows by its K/N share of the load.
+
+Traffic:
+
+- **Load.** The accounts submit in turn, round-robin over the nodes, each statement on a fresh
+  topic and without a channel. The rate follows `--load-steps` and stops after the last step.
+- **Probes.** By default five per second from their own accounts, rotating over a fixed pool of 200
+  topics, each written through a node that is not a replica of its topic.
+
+Before the load starts, every node subscribes to the pool topics it is a replica of, and the
+subscriptions stay open for the whole run. A topic subscription changes the node's affinity filter,
+and on every filter change its peers replay their whole stores to it, so the subscriptions open
+while the stores are empty. A node restart or a dropped subscription costs that node such a replay,
+and the bench's exit costs every node one.
+
+Checks:
+
+- **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`. A replica that
+  was offline at some point since the probe was written is excused, and the probe counts as
+  `excused` when only such replicas miss it.
+- **Restart.** A node is offline from the moment its connection drops until its subscriptions are
+  open again and have replayed its store. The replay must hold every probe that the node had
+  stored. A subscription that breaks while the node stays up, because the bench read it too slowly
+  or an event did not decode, is no outage: the bench logs the cause and subscribes again. A probe
+  that only such a replica did not report in time counts as `unobserved`, from the break until
+  the replay of the new subscription ends. It fails nothing, and the closing line of the run gives
+  the count.
+- **Final.** At the end every node is read through a second subscription to the same topics, which
+  leaves its filter unchanged while the first one is open. A probe gone from a replica that had
+  stored it is `lost`, and one that a replica never stored although it stayed online from the
+  probe's write to its deadline is `undelivered`.
+  Both fail the run. A probe that a restarted replica still misses is `catching_up` and fails
+  nothing. A probe that a replica stores although its subscription never reported it is
+  `unreported`: the subscription of that node went silent, so the delivery violations that name
+  the node say nothing about delivery.
+
+Restarting nodes during a run is a supported scenario. The end report says for each restarted node
+how long it was away and how long after its return it had the probes that it missed. A probe that
+waited for an offline replica and still reached it within the deadline counts as in time with its
+full latency, so an outage raises the percentiles of its load step.
+
+The probes measure the best case. A replica subscribed to a topic advertises it, so its peers send
+it the probes of that topic even where the DHT routing alone would miss it. The load statements,
+which nobody subscribes to, travel by the DHT routing only, and the bench does not check where they
+land.
+
+Accounts: load `0..load_accounts`, then the probe accounts. Provision all of them with the same
+allowance, above what a node holds per account: the K/N share of an account's load, and all of a
+probe account's probes, as an account may keep writing to one probe topic. The bench refuses to
+start when the allowance count is too small. It does not know the allowance size, and a size that
+is too small shows up as rejected statements.
+
+```bash
+setup-allowances \
+  --rpc-endpoint ws://node0:9944 \
+  --sudo-seed "//Alice" \
+  --num-clients 10600 \
+  --allowance-max-count 2000 \
+  --allowance-max-size 3000000
+```
+
+Run, listing every statement node, as probes are checked against the K closest of them:
+
+```bash
+statement-dht-bench \
+  --rpc-endpoints ws://node0:9944,ws://node1:9944,...,ws://node79:9944 \
+  --replication-factor 20 \
+  --load-steps 2500:600,5000:600,10000:600,15000:1980,2500:300 \
+  --duration-secs 6000
+```
+
+These steps write 40.95M statements, ~10.2M per node with K = 20 of 80 nodes. A full store refuses
+new statements (`StoreFull`) instead of evicting old ones, and the node defaults stop at 4,194,304
+statements and 2 GiB, so run the nodes with room for the busiest one, e.g.
+`--statement-store-max-total-statements 16000000 --statement-store-max-total-size 21474836480`.
+
+Every minute the run logs the delivery of the probes that settled in that minute, one line per load
+step and one `idle` line for the probes written after the load, then the violation count so far. At
+the end it logs the same lines for the whole run, in this shape:
+
+```text
+  <step>:<rate>/s: <n> probes, <n> on all replicas in time; all replicas p50 <s> p90 <s> p99 <s> max <s>; first replica p50 <s> p99 <s>
+```
+
+A step label names the configured rate. The end report also says what the nodes took in each step,
+so read the delivery lines against it:
+
+```text
+  <step>:<rate>/s: <n> accepted of <n> planned (<share>%), <rate>/s
+```
+
+Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
+
+| Metric | Meaning |
+| --- | --- |
+| `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply: its status, `error` for a JSON-RPC error, `rpc_error` for no reply |
+| `statement_dht_load_skipped_total` | Load the bench skipped after falling more than a second behind |
+| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `unobserved`, `violation`) per probe; `restart` (`ok`, `violation`) per probe that a returned node had stored; `final` (`ok`, `lost`, `catching_up`, `unreported`) per probe and replica, `undelivered` per probe |
+| `statement_dht_resubscriptions_total` | Probe subscriptions opened again after a node dropped them |
+| `statement_dht_probe_first_replica_seconds{step}` | Probe submission to its storage on the first replica |
+| `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
+
+The run refuses to start if two endpoints lead to the same node, if the endpoints do not outnumber
+K, or if the metrics server does not start. A delivery violation is logged with the probe hash, its
+topic and the nodes involved. The final check logs the lost probes as a count per node and the
+undelivered probes as one count, each with one example hash. At the end the run logs every metric
+series except the histogram buckets and exits with an error if any check failed, if a node answered
+a statement with anything but `new` or `known` (e.g. `rejected` by a full store, or a JSON-RPC
+error), if the final check could not read every node, if no probe was checked at all, or if the
+nodes accepted no statement of a load step. A submission that gets no reply fails nothing, as a
+write to a node that restarts ends this way. An interrupted run still waits one probe deadline and
+makes the final check, and it skips only the check of the load steps.
