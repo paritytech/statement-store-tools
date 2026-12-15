@@ -389,8 +389,13 @@ pub async fn run(args: Args) -> Result<()> {
 		0 => String::new(),
 		owed => format!(", {owed} probes still owed by replicas that were offline"),
 	};
+	let unobserved = match bench.metrics.count(Check::DeliveryUnobserved) {
+		0 => String::new(),
+		unobserved => format!(", {unobserved} probes unobserved behind a broken subscription"),
+	};
+	let notes = owed + &unobserved;
 	if interrupted {
-		info!("Run {run_id} was interrupted before its end, without violations so far{owed}");
+		info!("Run {run_id} was interrupted before its end, without violations so far{notes}");
 		return Ok(());
 	}
 	// Probes that pass while the nodes take no load say nothing about delivery under that load.
@@ -401,7 +406,7 @@ pub async fn run(args: Args) -> Result<()> {
 			schedule.label(Some(idx))
 		);
 	}
-	info!("Run {run_id} ended without violations{owed}");
+	info!("Run {run_id} ended without violations{notes}");
 	Ok(())
 }
 

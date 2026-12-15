@@ -26,7 +26,8 @@
 //! Checks:
 //!
 //! - Delivery: a probe must reach all K replicas within the deadline. A replica that was offline at
-//!   some point since the probe was written is excused.
+//!   some point since the probe was written is excused. A replica whose subscription the bench lost
+//!   while the node stayed up leaves the probe unobserved, which fails nothing.
 //! - Restart: a node that comes back must still hold every probe it had stored.
 //! - Final: a probe gone from a replica that had stored it is lost, one that a replica never stored
 //!   although it stayed online is undelivered. A probe that a replica stores although its
@@ -223,6 +224,10 @@ pub struct Tracker {
 	/// Per node, since when it is offline, and when it last came back.
 	offline_since: Vec<Option<Instant>>,
 	back_at: Vec<Option<Instant>>,
+	/// Per node, since when the bench cannot see what it stores although it is up, and when the
+	/// bench last saw it again.
+	blind_since: Vec<Option<Instant>>,
+	sight_at: Vec<Option<Instant>>,
 	catch_up: Vec<Option<CatchUp>>,
 }
 
@@ -239,6 +244,8 @@ impl Tracker {
 			owed: vec![HashSet::new(); nodes],
 			offline_since: vec![None; nodes],
 			back_at: vec![None; nodes],
+			blind_since: vec![None; nodes],
+			sight_at: vec![None; nodes],
 			catch_up: (0..nodes).map(|_| None).collect(),
 		}
 	}
@@ -295,7 +302,8 @@ impl Tracker {
 			probe.settled = true;
 			self.outcomes.push(Outcome { step: probe.step, first: probe.first, all: None });
 			// The replicas that the probe had not reached at its deadline: those offline at some
-			// point since it was written, and the others.
+			// point since it was written, those that the bench could not see at some point since
+			// then, and the others.
 			let due = probe.submitted + deadline;
 			let (excused, missed): (Vec<usize>, Vec<usize>) = pool.replicas[probe.topic]
 				.iter()
@@ -304,8 +312,16 @@ impl Tracker {
 					self.offline_since[node].is_some() ||
 						self.back_at[node].is_some_and(|back| back > probe.submitted)
 				});
-			let result =
-				if missed.is_empty() { Check::DeliveryExcused } else { Check::DeliveryViolation };
+			let (unseen, missed): (Vec<usize>, Vec<usize>) =
+				missed.into_iter().partition(|&node| {
+					self.blind_since[node].is_some() ||
+						self.sight_at[node].is_some_and(|sight| sight > probe.submitted)
+				});
+			let result = match (missed.is_empty(), unseen.is_empty()) {
+				(false, _) => Check::DeliveryViolation,
+				(true, false) => Check::DeliveryUnobserved,
+				(true, true) => Check::DeliveryExcused,
+			};
 			bench.metrics.check(result, 1);
 			for &node in &excused {
 				// An offline replica's debt is counted when it comes back.
@@ -321,14 +337,17 @@ impl Tracker {
 			if !missed.is_empty() {
 				warn!(
 					"Probe {} on topic {} reached {}/{} replicas within {deadline:?}, written via {}: \
-					 missing on {:?}, excused offline {:?}",
+					 missing on {:?}, excused offline {:?}, unobserved on {:?}",
 					HexDisplay::from(hash),
 					HexDisplay::from(&pool.topics[probe.topic]),
-					bench.replication_factor.saturating_sub(missed.len() + excused.len()),
+					bench
+						.replication_factor
+						.saturating_sub(missed.len() + excused.len() + unseen.len()),
 					bench.replication_factor,
 					self.endpoints[probe.entry],
 					names(&self.endpoints, &missed),
 					names(&self.endpoints, &excused),
+					names(&self.endpoints, &unseen),
 				);
 			}
 		}
@@ -338,6 +357,22 @@ impl Tracker {
 	/// subscriptions ends.
 	fn went_offline(&mut self, node: usize) {
 		self.offline_since[node].get_or_insert_with(Instant::now);
+	}
+
+	/// The bench lost the subscriptions of `node` although the node is up. Until their replay ends,
+	/// the bench cannot tell a probe that `node` missed from one that it stored.
+	fn went_blind(&mut self, node: usize) {
+		self.blind_since[node].get_or_insert_with(Instant::now);
+	}
+
+	/// The replay of the reopened subscriptions of `node` ended with `held`, its store now.
+	fn replayed(&mut self, bench: &Bench, node: usize, now: Instant, held: &HashSet<Hash>) {
+		if self.blind_since[node].take().is_some() {
+			self.sight_at[node] = Some(now);
+		}
+		if self.offline_since[node].is_some() {
+			self.back_online(bench, node, now, held);
+		}
 	}
 
 	/// `node` is back. `held`, its store now, must include every probe it had stored.
@@ -484,14 +519,14 @@ pub async fn watch(
 	let mut resubscribed = false;
 	loop {
 		// Only a node that was away is excused the probes it missed. A subscription that broke
-		// on a node that stayed up excuses nothing, so the probes it failed to report in time
-		// count against the run.
+		// on a node that stayed up says nothing about that node, so the probes that it did not
+		// report in time count as unobserved.
 		let mut offline = match follow(&bench, &tracker, node, subscriptions, resubscribed).await {
 			End::Offline => true,
 			End::Broken(cause) => {
 				warn!(
-					"The probe subscription on {} broke although the node stayed up, so the \
-					 delivery times and violations that name this node are unreliable: {cause}",
+					"The probe subscription on {} broke although the node stayed up, so the probes \
+					 that it does not report in time count as unobserved: {cause}",
 					bench.nodes[node].endpoint
 				);
 				false
@@ -499,6 +534,8 @@ pub async fn watch(
 		};
 		if offline {
 			tracker.lock().await.went_offline(node);
+		} else {
+			tracker.lock().await.went_blind(node);
 		}
 		warn!(
 			"{} dropped its probe subscriptions; subscribing again changes its affinity filter",
@@ -528,8 +565,7 @@ pub async fn watch(
 			}
 		};
 		bench.metrics.resubscribed();
-		// A node whose earlier return broke off before its replay ended is still away.
-		resubscribed = tracker.lock().await.offline_since[node].is_some();
+		resubscribed = true;
 	}
 }
 
@@ -546,18 +582,18 @@ pub async fn subscribe(
 	Ok(subscriptions)
 }
 
-/// Report the probes `subscriptions` deliver until one ends, and say why it ended. After the
-/// node's return, the replay and the probes arriving with it are checked against what the node had
-/// stored.
+/// Report the probes `subscriptions` deliver until one ends, and say why it ended. After a
+/// resubscription, the tracker gets the replay and the probes arriving with it as the node's
+/// store.
 async fn follow(
 	bench: &Bench,
 	tracker: &Mutex<Tracker>,
 	node: usize,
 	subscriptions: Vec<Subscription<StatementEvent>>,
-	returned: bool,
+	resubscribed: bool,
 ) -> End {
 	let mut replaying = subscriptions.len();
-	let mut held = returned.then(HashSet::new);
+	let mut held = resubscribed.then(HashSet::new);
 	// Each stream ends with the reason why its subscription closed.
 	let mut events = stream::select_all(subscriptions.into_iter().map(|subscription| {
 		stream::unfold(Some(subscription), |subscription| async move {
@@ -593,7 +629,7 @@ async fn follow(
 		if remaining == Some(0) && replaying > 0 {
 			replaying -= 1;
 			if let (0, Some(held)) = (replaying, &held) {
-				tracker.back_online(bench, node, now, held);
+				tracker.replayed(bench, node, now, held);
 			}
 		}
 	}
@@ -1043,6 +1079,32 @@ mod tests {
 		tracker.arrived(&bench, 1, hash, back + Duration::from_secs(45));
 		let report = tracker.catch_up_report(back + Duration::from_secs(50));
 		assert!(report.contains("caught up on 1 probes 45.0s after its return"), "{report}");
+	}
+
+	#[test]
+	fn probe_that_a_broken_subscription_hid_is_unobserved() {
+		let (bench, pool) = (bench(2), pool());
+		let mut tracker = tracker();
+		let submitted = Instant::now();
+		let (hidden, missed) = ([1; 32], [2; 32]);
+		tracker.probes.insert(hidden, probe(submitted));
+		tracker.arrived(&bench, 0, hidden, submitted + Duration::from_secs(1));
+		tracker.went_blind(1);
+		tracker.replayed(&bench, 1, submitted + Duration::from_secs(90), &HashSet::new());
+		// Written after the bench saw the node again.
+		let later = submitted + Duration::from_secs(100);
+		tracker.probes.insert(missed, probe(later));
+		tracker.arrived(&bench, 0, missed, later + Duration::from_secs(1));
+
+		tracker.settle(&bench, &pool, submitted + DEADLINE);
+		assert_eq!(bench.metrics.count(Check::DeliveryUnobserved), 1);
+		assert_eq!(bench.metrics.violations(), 0);
+		assert!(tracker.owed[1].is_empty());
+		assert!(tracker.catch_up[1].is_none());
+
+		tracker.settle(&bench, &pool, later + DEADLINE);
+		assert_eq!(bench.metrics.count(Check::DeliveryViolation), 1);
+		assert_eq!(bench.metrics.deliveries_checked(), 2);
 	}
 
 	#[test]

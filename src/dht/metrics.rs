@@ -39,6 +39,7 @@ const LATENCY_BUCKETS: [f64; 12] =
 pub enum Check {
 	DeliveryOk,
 	DeliveryExcused,
+	DeliveryUnobserved,
 	DeliveryViolation,
 	RestartOk,
 	RestartViolation,
@@ -55,6 +56,7 @@ impl Check {
 		match self {
 			Self::DeliveryOk => ["delivery", "ok"],
 			Self::DeliveryExcused => ["delivery", "excused"],
+			Self::DeliveryUnobserved => ["delivery", "unobserved"],
 			Self::DeliveryViolation => ["delivery", "violation"],
 			Self::RestartOk => ["restart", "ok"],
 			Self::RestartViolation => ["restart", "violation"],
@@ -75,6 +77,7 @@ impl Check {
 			Self::FinalUndelivered => true,
 			Self::DeliveryOk |
 			Self::DeliveryExcused |
+			Self::DeliveryUnobserved |
 			Self::RestartOk |
 			Self::FinalOk |
 			Self::FinalCatchingUp |
@@ -227,10 +230,15 @@ impl Metrics {
 
 	/// Probes checked for delivery, whatever the result.
 	pub fn deliveries_checked(&self) -> u64 {
-		[Check::DeliveryOk, Check::DeliveryExcused, Check::DeliveryViolation]
-			.into_iter()
-			.map(|check| self.count(check))
-			.sum()
+		[
+			Check::DeliveryOk,
+			Check::DeliveryExcused,
+			Check::DeliveryUnobserved,
+			Check::DeliveryViolation,
+		]
+		.into_iter()
+		.map(|check| self.count(check))
+		.sum()
 	}
 
 	/// Outcomes that fail the run: a failed probe check, and a submission that a node refused.
@@ -266,6 +274,7 @@ mod tests {
 		let metrics = Metrics::new().unwrap();
 		metrics.check(Check::DeliveryOk, 1);
 		metrics.check(Check::DeliveryExcused, 1);
+		metrics.check(Check::DeliveryUnobserved, 1);
 		metrics.check(Check::RestartOk, 1);
 		metrics.check(Check::FinalOk, 1);
 		metrics.check(Check::FinalCatchingUp, 1);
@@ -274,6 +283,6 @@ mod tests {
 		metrics.submit("load", &Ok(json!({ "status": "known" })));
 		metrics.submit("load", &Err(SubmitError::Rpc(anyhow::anyhow!("connection closed"))));
 		assert_eq!(metrics.violations(), 0);
-		assert_eq!(metrics.deliveries_checked(), 2);
+		assert_eq!(metrics.deliveries_checked(), 3);
 	}
 }

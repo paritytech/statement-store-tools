@@ -491,7 +491,10 @@ Checks:
 - **Restart.** A node is offline from the moment its connection drops until its subscriptions are
   open again and have replayed its store. The replay must hold every probe that the node had
   stored. A subscription that breaks while the node stays up, because the bench read it too slowly
-  or an event did not decode, excuses nothing: the bench logs the cause and subscribes again.
+  or an event did not decode, is no outage: the bench logs the cause and subscribes again. A probe
+  that only such a replica did not report in time counts as `unobserved`, from the break until
+  the replay of the new subscription ends. It fails nothing, and the closing line of the run gives
+  the count.
 - **Final.** At the end every node is read through a second subscription to the same topics, which
   leaves its filter unchanged while the first one is open. A probe gone from a replica that had
   stored it is `lost`, and one that a replica never stored although it stayed online from the
@@ -562,7 +565,7 @@ Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
 | --- | --- |
 | `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply: its status, `error` for a JSON-RPC error, `rpc_error` for no reply |
 | `statement_dht_load_skipped_total` | Load the bench skipped after falling more than a second behind |
-| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `violation`) per probe; `restart` (`ok`, `violation`) per probe that a returned node had stored; `final` (`ok`, `lost`, `catching_up`, `unreported`) per probe and replica, `undelivered` per probe |
+| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `unobserved`, `violation`) per probe; `restart` (`ok`, `violation`) per probe that a returned node had stored; `final` (`ok`, `lost`, `catching_up`, `unreported`) per probe and replica, `undelivered` per probe |
 | `statement_dht_resubscriptions_total` | Probe subscriptions opened again after a node dropped them |
 | `statement_dht_probe_first_replica_seconds{step}` | Probe submission to its storage on the first replica |
 | `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
