@@ -32,6 +32,8 @@ use tokio::sync::{watch, Semaphore};
 
 /// How often the load tops up the statements due so far.
 const PACE: Duration = Duration::from_millis(10);
+/// How far the load may fall behind before it skips statements.
+const MAX_LAG: Duration = Duration::from_secs(1);
 
 /// A load step: `rate` statements per second across all accounts for `secs` seconds.
 #[derive(Clone, Debug)]
@@ -65,11 +67,6 @@ impl Schedule {
 			end += Duration::from_secs(step.secs);
 			elapsed < end
 		})
-	}
-
-	/// The rate `elapsed` into the load, zero after the last step.
-	pub fn rate_at(&self, elapsed: Duration) -> u32 {
-		self.step_at(elapsed).map_or(0, |idx| self.0[idx].rate)
 	}
 
 	/// How reports name a step: its number and rate, or `idle` after the load.
@@ -120,7 +117,8 @@ pub async fn run(bench: Arc<Bench>, load: Load, started: Instant, mut stop: watc
 		}
 		let elapsed = started.elapsed();
 		let due = load.schedule.due_at(elapsed);
-		let (resume, skipped) = resume_from(sent, due, load.schedule.rate_at(elapsed) as f64);
+		let last_second = due - load.schedule.due_at(elapsed.saturating_sub(MAX_LAG));
+		let (resume, skipped) = resume_from(sent, due, last_second);
 		bench.metrics.load_skipped(skipped);
 		sent = resume;
 		while sent < due {
@@ -147,13 +145,64 @@ pub async fn run(bench: Arc<Bench>, load: Load, started: Instant, mut stop: watc
 	}
 }
 
-/// Where to resume from `sent` when `due` statements are due: a backlog beyond one second of load
-/// is skipped instead of burst out, so the offered rate stays the configured one. Returns the
-/// resume point and the number skipped.
-fn resume_from(sent: u64, due: u64, rate: f64) -> (u64, u64) {
-	let max_backlog = rate.ceil() as u64;
-	match due.saturating_sub(sent).checked_sub(max_backlog) {
-		Some(skipped) if skipped > 0 => (sent + skipped, skipped),
-		_ => (sent, 0),
+/// Where to resume from `sent` when `due` statements are due: a backlog beyond `max_backlog`, the
+/// load of the last second, is skipped instead of burst out, so the offered rate stays the
+/// configured one. Returns the resume point and the number skipped.
+fn resume_from(sent: u64, due: u64, max_backlog: u64) -> (u64, u64) {
+	let skipped = due.saturating_sub(sent).saturating_sub(max_backlog);
+	(sent + skipped, skipped)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn schedule() -> Schedule {
+		Schedule(vec![Step { rate: 100, secs: 10 }, Step { rate: 20, secs: 5 }])
+	}
+
+	#[test]
+	fn step_parses_rate_and_seconds() {
+		let step: Step = "2500:600".parse().unwrap();
+		assert_eq!((step.rate, step.secs), (2500, 600));
+		assert!("2500".parse::<Step>().is_err());
+		assert!("fast:600".parse::<Step>().is_err());
+	}
+
+	#[test]
+	fn schedule_follows_its_steps() {
+		let schedule = schedule();
+		assert_eq!(schedule.total(), 1_100);
+		assert_eq!(schedule.secs(), 15);
+		assert_eq!(schedule.step_at(Duration::from_secs(9)), Some(0));
+		assert_eq!(schedule.step_at(Duration::from_secs(10)), Some(1));
+		assert_eq!(schedule.step_at(Duration::from_secs(15)), None);
+		assert_eq!(schedule.due_at(Duration::from_millis(500)), 50);
+		assert_eq!(schedule.due_at(Duration::from_secs(12)), 1_040);
+		assert_eq!(schedule.due_at(Duration::from_secs(60)), 1_100);
+		assert_eq!(schedule.label(Some(1)), "2:20/s");
+		assert_eq!(schedule.label(None), "idle");
+	}
+
+	#[test]
+	fn backlog_within_the_last_second_is_kept() {
+		assert_eq!(resume_from(900, 1_000, 100), (900, 0));
+		assert_eq!(resume_from(1_000, 1_000, 0), (1_000, 0));
+	}
+
+	#[test]
+	fn backlog_beyond_the_last_second_is_skipped() {
+		assert_eq!(resume_from(700, 1_000, 100), (900, 200));
+	}
+
+	#[test]
+	fn end_of_the_load_skips_nothing() {
+		// The last tick of the last step leaves a few statements unsent. They are still inside
+		// the last second when the next tick comes, after the load.
+		let schedule = schedule();
+		let elapsed = Duration::from_millis(15_005);
+		let due = schedule.due_at(elapsed);
+		let last_second = due - schedule.due_at(elapsed.saturating_sub(MAX_LAG));
+		assert_eq!(resume_from(due - 1, due, last_second), (due - 1, 0));
 	}
 }

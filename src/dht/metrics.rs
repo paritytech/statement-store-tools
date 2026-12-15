@@ -18,8 +18,9 @@
 
 //! Prometheus metrics of `statement-dht-bench`.
 
+use super::node::status;
 use anyhow::Result;
-use sp_statement_store::SubmitResult;
+use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use substrate_prometheus_endpoint::{
 	prometheus::{Encoder, TextEncoder},
@@ -35,7 +36,7 @@ pub struct Metrics {
 	load_skipped: Counter<U64>,
 	checks: CounterVec<U64>,
 	resubscriptions: Counter<U64>,
-	replica_seconds: HistogramVec,
+	first_replica_seconds: HistogramVec,
 	all_replicas_seconds: HistogramVec,
 }
 
@@ -78,7 +79,7 @@ impl Metrics {
 			checks: counter_vec(
 				&registry,
 				"statement_dht_checks_total",
-				"Probe checks (delivery, restart, final), by check and result.",
+				"Probe checks (delivery, final), by check and result.",
 				&["check", "result"],
 			)?,
 			resubscriptions: register(
@@ -88,10 +89,10 @@ impl Metrics {
 				)?,
 				&registry,
 			)?,
-			replica_seconds: latency(
+			first_replica_seconds: latency(
 				&registry,
-				"statement_dht_probe_replica_seconds",
-				"Time from a probe's submission to its storage on one replica, by load step.",
+				"statement_dht_probe_first_replica_seconds",
+				"Time from a probe's submission to its storage on the first replica, by load step.",
 			)?,
 			all_replicas_seconds: latency(
 				&registry,
@@ -108,14 +109,9 @@ impl Metrics {
 			.map_err(|e| anyhow::anyhow!("prometheus exposition server failed: {e}"))
 	}
 
-	pub fn submit(&self, class: &str, result: &Result<SubmitResult>) {
+	pub fn submit(&self, class: &str, result: &Result<Value>) {
 		let result = match result {
-			Ok(SubmitResult::New) => "new",
-			Ok(SubmitResult::Known) => "known",
-			Ok(SubmitResult::KnownExpired) => "known_expired",
-			Ok(SubmitResult::Rejected(_)) => "rejected",
-			Ok(SubmitResult::Invalid(_)) => "invalid",
-			Ok(SubmitResult::InternalError(_)) => "internal_error",
+			Ok(reply) => status(reply),
 			Err(_) => "rpc_error",
 		};
 		self.submit.with_label_values(&[class, result]).inc();
@@ -133,8 +129,10 @@ impl Metrics {
 		self.resubscriptions.inc();
 	}
 
-	pub fn replica_latency(&self, step: &str, latency: Duration) {
-		self.replica_seconds.with_label_values(&[step]).observe(latency.as_secs_f64());
+	pub fn first_replica_latency(&self, step: &str, latency: Duration) {
+		self.first_replica_seconds
+			.with_label_values(&[step])
+			.observe(latency.as_secs_f64());
 	}
 
 	pub fn all_replicas_latency(&self, step: &str, latency: Duration) {
@@ -156,7 +154,7 @@ impl Metrics {
 
 	/// Probes checked for delivery, whatever the result.
 	pub fn deliveries_checked(&self) -> u64 {
-		["ok", "excused", "violation"]
+		["ok", "violation"]
 			.iter()
 			.map(|result| self.checks.with_label_values(&["delivery", result]).get())
 			.sum()
@@ -164,15 +162,10 @@ impl Metrics {
 
 	/// Outcomes that fail the run: a failed probe check, and a statement a node refused to store.
 	pub fn violations(&self) -> u64 {
-		let checks = [
-			("delivery", "violation"),
-			("restart", "violation"),
-			("final", "lost"),
-			("final", "undelivered"),
-		]
-		.iter()
-		.map(|(check, result)| self.checks.with_label_values(&[check, result]).get())
-		.sum::<u64>();
+		let checks = [("delivery", "violation"), ("final", "lost"), ("final", "undelivered")]
+			.iter()
+			.map(|(check, result)| self.checks.with_label_values(&[check, result]).get())
+			.sum::<u64>();
 		let rejected = ["load", "probe"]
 			.iter()
 			.map(|class| self.submit.with_label_values(&[class, "rejected"]).get())

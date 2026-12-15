@@ -26,8 +26,9 @@ use jsonrpsee::{
 	ws_client::{WsClient, WsClientBuilder},
 };
 use sc_network_types::PeerId;
+use serde_json::Value;
 use sp_core::{blake2_256, Bytes};
-use sp_statement_store::{Statement, StatementEvent, SubmitResult, TopicFilter};
+use sp_statement_store::{Statement, StatementEvent, TopicFilter};
 use std::{str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
@@ -70,19 +71,24 @@ impl Node {
 	}
 
 	/// The client of `connection`, reconnected first if it dropped, e.g. when the node restarted.
+	/// One caller reconnects and the others fail at once: queueing behind a node that does not
+	/// answer would hold the in-flight slots of the whole load.
 	async fn client(&self, connection: &RwLock<Arc<WsClient>>) -> Result<Arc<WsClient>> {
-		let current = connection.read().await.clone();
+		let reconnecting = || anyhow!("{} is reconnecting", self.endpoint);
+		let current = connection.try_read().map_err(|_| reconnecting())?.clone();
 		if current.is_connected() {
 			return Ok(current);
 		}
-		let mut client = connection.write().await;
+		let mut client = connection.try_write().map_err(|_| reconnecting())?;
 		if !client.is_connected() {
 			*client = Arc::new(connect(&self.endpoint).await?);
 		}
 		Ok(client.clone())
 	}
 
-	pub async fn submit(&self, statement: &Statement) -> Result<SubmitResult> {
+	/// Submit `statement` and return the node's reply as JSON, so that a status or a rejection
+	/// reason unknown to the pinned `sp-statement-store` is still told from an RPC failure.
+	pub async fn submit(&self, statement: &Statement) -> Result<Value> {
 		let encoded: Bytes = statement.encode().into();
 		self.client(&self.requests)
 			.await?
@@ -132,6 +138,11 @@ impl Node {
 	}
 }
 
+/// The `status` of a `statement_submit` reply: `new`, `known`, `rejected` or `invalid`.
+pub fn status(reply: &Value) -> &str {
+	reply.get("status").and_then(Value::as_str).unwrap_or("unknown")
+}
+
 /// Node indices by the XOR distance of their key to `topic`, closest first: the order the DHT
 /// ranks replicas in. Distinct keys never tie.
 pub fn by_distance(keys: &[[u8; 32]], topic: &[u8; 32]) -> Vec<usize> {
@@ -140,4 +151,24 @@ pub fn by_distance(keys: &[[u8; 32]], topic: &[u8; 32]) -> Vec<usize> {
 		std::array::from_fn(|i| keys[idx][i] ^ topic[i])
 	});
 	order
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn nodes_rank_by_xor_distance_to_the_topic() {
+		let keys = [[0b0000_0000; 32], [0b1111_0000; 32], [0b1100_0000; 32]];
+		assert_eq!(by_distance(&keys, &[0b1110_0000; 32]), vec![1, 2, 0]);
+		assert_eq!(by_distance(&keys, &[0b0000_0001; 32]), vec![0, 2, 1]);
+	}
+
+	#[test]
+	fn status_reads_replies_the_pinned_types_lack() {
+		let reply = serde_json::json!({ "status": "rejected", "reason": "trackFull" });
+		assert_eq!(status(&reply), "rejected");
+		assert_eq!(status(&serde_json::json!({ "status": "new" })), "new");
+		assert_eq!(status(&serde_json::json!("garbage")), "unknown");
+	}
 }

@@ -484,17 +484,18 @@ node such a replay, and so does the bench's exit.
 
 Checks:
 
-- **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`. A replica that was
-  offline meanwhile is excused but owes the probe until its peers' replay delivers it.
-- **Restart.** When a node comes back, the bench subscribes again, and the replay must hold every
-  probe the node had stored before.
+- **Delivery.** A probe must reach all K replicas within `--probe-deadline-secs`.
 - **Final.** At the end every node is read through a second subscription to the same topics, which
   leaves its filter unchanged. A probe gone from a replica that had stored it is `lost`, and one a
-  replica never stored although it was online at the deadline is `undelivered`. Both fail the run.
-  A probe a returned replica still owes is `catching_up`, reported but not a failure.
+  replica never stored is `undelivered`. Both fail the run.
 
-The end of the run also reports each node that went offline: how long it was away and how long it
-took after its return to store every probe it missed, or how many it still misses.
+A node that restarts mid-run is not excused: the probes it misses while away count as delivery
+violations, and the final check tells whether it stored them later and kept the ones it had.
+
+The probes measure the best case. A replica subscribed to a topic advertises it, so its peers send
+it the probes of that topic even where the DHT routing alone would miss it. The load statements,
+which nobody subscribes to, travel by the DHT routing only, and the bench does not check where they
+land.
 
 Accounts: load `0..load_accounts`, then the probe accounts. Provision all of them with the same
 allowance, above what a node holds per account (the bench refuses to start otherwise): the K/N
@@ -529,7 +530,7 @@ Every minute the run logs the probe delivery of that minute per load step, and a
 delivery over the whole run, in this shape:
 
 ```text
-  <step>:<rate>/s: <n> probes, <n> on all replicas in time; all replicas p50 <s> p90 <s> p99 <s> max <s>; one replica p50 <s> p99 <s>
+  <step>:<rate>/s: <n> probes, <n> on all replicas in time; all replicas p50 <s> p90 <s> p99 <s> max <s>; first replica p50 <s> p99 <s>
 ```
 
 Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
@@ -538,13 +539,13 @@ Metrics on `--metrics-addr` (default `0.0.0.0:9615`):
 | --- | --- |
 | `statement_dht_submit_total{class,result}` | Submissions by class (`load`, `probe`) and node reply |
 | `statement_dht_load_skipped_total` | Load the bench skipped after falling more than a second behind |
-| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `excused`, `violation`) per probe; `restart` (`ok`, `violation`) per probe and replica; `final` (`ok`, `lost`, `catching_up`) per probe and replica, `undelivered` per probe |
+| `statement_dht_checks_total{check,result}` | `delivery` (`ok`, `violation`) per probe; `final` (`ok`, `lost`) per probe and replica, `undelivered` per probe |
 | `statement_dht_resubscriptions_total` | Probe subscriptions opened again after a node dropped them |
-| `statement_dht_probe_replica_seconds{step}` | Probe submission to its storage on one replica |
+| `statement_dht_probe_first_replica_seconds{step}` | Probe submission to its storage on the first replica |
 | `statement_dht_probe_all_replicas_seconds{step}` | Probe submission to its storage on all K replicas |
 
 The run refuses to start if two endpoints lead to the same node. A delivery violation is logged
-with the probe hash, its topic and the nodes involved; the restart and final checks log a count per
-node with one example hash. At the end the run logs every metric series and exits with an error if
+with the probe hash, its topic and the nodes involved; the final check logs a count per node with
+one example hash. At the end the run logs every metric series and exits with an error if
 any check failed, if a node refused a statement (`rejected`, e.g. a full store), if the final check
 could not read every node, or if no probe was checked at all.

@@ -334,12 +334,9 @@ pub async fn run(args: Args) -> Result<()> {
 		.send(true)
 		.map_err(|_| anyhow!("probe settling exited before the stop"))?;
 	settle.await?;
-	tracker.lock().await.settle(&bench, &pool, Instant::now(), Duration::ZERO);
+	tracker.lock().await.settle(&bench, &pool, Instant::now(), deadline);
 	let final_read = probes::final_check(&bench, &pool, &tracker).await;
-	let (report, catch_up) = {
-		let mut tracker = tracker.lock().await;
-		(tracker.report(), tracker.catch_up_report(&bench, Instant::now()))
-	};
+	let report = tracker.lock().await.report();
 	for watcher in watchers {
 		watcher.abort();
 	}
@@ -350,9 +347,6 @@ pub async fn run(args: Args) -> Result<()> {
 	);
 
 	info!("Run {run_id} probe delivery by load step:\n{report}");
-	if !catch_up.is_empty() {
-		info!("Run {run_id} catch-up of the nodes that went offline:\n{catch_up}");
-	}
 	info!("Run {run_id} totals:\n{}", bench.metrics.summary()?);
 	let violations = bench.metrics.violations();
 	ensure!(violations == 0, "run {run_id} ended with {violations} violations");
